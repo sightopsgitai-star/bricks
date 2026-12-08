@@ -384,28 +384,75 @@ function buildPayload() {
   };
 }
 
-// ─── OPC-UA Polling ──────────────────────────────────────────────────────────
+// ─── OPC-UA Polling (Self-Healing Connection Manager) ───────────────────────
 
-const opcClient = OPCUAClient.create({
-  applicationName:          'BricksDashboard',
-  connectionStrategy: {
-    initialDelay: 2000,
-    maxRetry:     Infinity,
-    maxDelay:     15000,
-  },
-  securityMode:             MessageSecurityMode.None,
-  securityPolicy:           SecurityPolicy.None,
-  endpointMustExist:        false,
-  requestedSessionTimeout:  config.requestedSessionTimeout,
-  connectionTimeout:        config.connectionTimeout,
-  keepSessionAlive:         true,
-});
+let opcClient          = null;
+let activeSession      = null;
+let transportConnected = false;
+let consecutiveErrors  = 0;
 
-opcClient.on('connection_lost',          () => { plcConnected = false; console.log('[PLC] Connection LOST — will retry'); });
-opcClient.on('connection_reestablished', () => { plcConnected = true;  console.log('[PLC] Connection RE-ESTABLISHED ✅'); });
-opcClient.on('backoff', (n, delay)       =>  console.log(`[PLC] Retry #${n} in ${(delay/1000).toFixed(1)}s...`));
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((resolve) => setTimeout(resolve, ms)),
+  ]);
+}
 
-let activeSession = null;
+function createOpcClient() {
+  const client = OPCUAClient.create({
+    applicationName:             'BricksDashboard',
+    connectionStrategy: {
+      initialDelay: 2000,
+      maxRetry:     3,
+      maxDelay:     10000,
+    },
+    securityMode:                MessageSecurityMode.None,
+    securityPolicy:              SecurityPolicy.None,
+    endpointMustExist:           false,
+    requestedSessionTimeout:     config.requestedSessionTimeout,
+    connectionTimeout:           config.connectionTimeout,
+    transportTimeout:            60000,
+    defaultSecureTokenLifetime:  600000,
+    keepSessionAlive:            true,
+    keepPendingSessionsOnDisconnect: false,
+  });
+
+  client.on('connection_lost', () => {
+    plcConnected = false;
+    console.log('[PLC] Connection LOST — will recover...');
+  });
+  client.on('connection_reestablished', () => {
+    plcConnected = true;
+    consecutiveErrors = 0;
+    console.log('[PLC] Connection RE-ESTABLISHED ✅');
+  });
+  client.on('close', () => {
+    transportConnected = false;
+    plcConnected = false;
+    activeSession = null;
+  });
+  client.on('backoff', (n, delay) =>
+    console.log(`[PLC] Retry #${n} in ${(delay / 1000).toFixed(1)}s...`)
+  );
+
+  return client;
+}
+
+async function resetOpcConnection() {
+  const oldSession = activeSession;
+  const oldClient  = opcClient;
+  activeSession      = null;
+  opcClient          = null;
+  transportConnected = false;
+  plcConnected       = false;
+
+  if (oldSession) {
+    await withTimeout(oldSession.close().catch(() => {}), 3000);
+  }
+  if (oldClient) {
+    await withTimeout(oldClient.disconnect().catch(() => {}), 3000);
+  }
+}
 
 let prevNetworkCommState = null;
 let netCommAutoPulse = true;
@@ -558,30 +605,54 @@ async function pollOnce() {
     }
     prevPollCycles = curTodayCycles;
     prevPollBlocks = curBlocks;
+    consecutiveErrors = 0;
 
   } catch (err) {
-    if (err.message.includes('BadSession') || err.message.includes('session')) {
-      console.warn('[PLC] Session invalid — recreating...');
-      activeSession = null;
-    }
+    const msg = err?.message || String(err);
+    consecutiveErrors++;
+    console.warn(`[PLC] Read error (#${consecutiveErrors}):`, msg);
     plcConnected = false;
+    if (
+      msg.includes('BadSession') ||
+      msg.includes('session') ||
+      msg.includes('Channel') ||
+      msg.includes('socket') ||
+      msg.includes('disconnected') ||
+      msg.includes('timeout') ||
+      consecutiveErrors >= 5
+    ) {
+      console.warn('[PLC] Resetting OPC-UA connection for clean reconnect...');
+      await resetOpcConnection();
+    }
   }
 }
 
 async function startPollLoop() {
+  let nextDelay = config.pollIntervalMs;
   try {
+    if (!transportConnected || !opcClient) {
+      await resetOpcConnection();
+      opcClient = createOpcClient();
+      console.log(`[PLC] Connecting to ${config.opcEndpoint} (timeout: ${config.connectionTimeout / 1000}s)...`);
+      await opcClient.connect(config.opcEndpoint);
+      transportConnected = true;
+      console.log('[PLC] Transport connected ✅');
+    }
+
     if (!activeSession) {
       console.log('[PLC] Creating OPC-UA session...');
       activeSession = await opcClient.createSession();
       console.log('[PLC] Session created ✅');
     }
+
     await pollOnce();
   } catch (err) {
-    console.warn('[PLC] Poll error:', err.message);
-    activeSession = null;
-    plcConnected  = false;
+    consecutiveErrors++;
+    console.warn(`[PLC] Connect/Poll error (#${consecutiveErrors}):`, err?.message || String(err));
+    await resetOpcConnection();
+    nextDelay = Math.min(5000 * consecutiveErrors, 15000);
   }
-  setTimeout(startPollLoop, config.pollIntervalMs);
+  setTimeout(startPollLoop, nextDelay);
 }
 
 // ─── API Routes ──────────────────────────────────────────────────────────────
@@ -1233,15 +1304,14 @@ app.listen(PORT, async () => {
   cachedTargetCount = await dbManager.getClientTargetCount(COMPANY_ID).catch(() => 5000);
   console.log(`[SERVER] Target count for ${COMPANY_ID}: ${cachedTargetCount}`);
 
-  console.log(`[PLC] Connecting to ${config.opcEndpoint} (timeout: ${config.connectionTimeout / 1000}s)...`);
-  opcClient.connect(config.opcEndpoint)
-    .then(() => {
-      console.log('[PLC] Transport connected ✅  Starting poll loop...');
-      startPollLoop();
-    })
-    .catch(err => {
-      console.error('[PLC] Initial connect failed:', err.message);
-      console.log('[PLC] Running in DB-only mode. Will retry OPC-UA in background...');
-      startPollLoop();
-    });
+  console.log(`[PLC] Starting self-healing OPC-UA poll loop for ${config.opcEndpoint}...`);
+  startPollLoop();
 });
+
+async function handleShutdown(signal) {
+  console.log(`[SERVER] Received ${signal} — closing OPC-UA session cleanly...`);
+  await resetOpcConnection();
+  process.exit(0);
+}
+process.on('SIGINT',  () => handleShutdown('SIGINT'));
+process.on('SIGTERM', () => handleShutdown('SIGTERM'));
