@@ -14,8 +14,9 @@ const {
   DataType,
 } = require('node-opcua');
 
-const config    = require('./opc_config');
-const dbManager = require('./db_manager');
+const config       = require('./opc_config');
+const dbManager    = require('./db_manager');
+const alertService = require('./alert_service');
 
 // ─── Express Setup ──────────────────────────────────────────────────────────
 
@@ -75,6 +76,9 @@ let prevPollCycles    = null;
 let prevPollBlocks    = null;
 let plcConnected      = false;
 let lastPollAt        = null;
+let lastDbWriteAt     = null;
+let lastDbWriteOk     = false;
+let lastDbWriteError  = null;
 let cachedTargetCount = 5000;
 let yesterdayCumulative = null; // { date: 'YYYY-MM-DD', cycles: X, blocks: Y }
 
@@ -513,49 +517,71 @@ async function pollOnce() {
 
     refreshAlerts();
 
-    // Persist to AWS RDS
+    // ── DB-FIRST PERSISTENCE: Write to PostgreSQL FIRST before exposing values ──
     const payload = buildPayload();
-    dbManager.updateToday(payload.stats, COMPANY_ID).catch(() => {});
-    dbManager.updateMachineStats(payload.machines, COMPANY_ID).catch(() => {});
+    try {
+      await dbManager.updateToday(payload.stats, COMPANY_ID);
 
-    // Persist hourly energy telemetry
-    dbManager.logHourlyEnergy(
-      COMPANY_ID,
-      payload.energyData.kwh,
-      payload.energyData.amps,
-      payload.energyData.pf,
-      payload.energyData
-    ).catch(() => {});
+      await Promise.all([
+        dbManager.updateMachineStats(payload.machines, COMPANY_ID).catch(e =>
+          console.error('[DB] updateMachineStats error:', e.message)
+        ),
+        dbManager.logHourlyEnergy(
+          COMPANY_ID,
+          payload.energyData.kwh,
+          payload.energyData.amps,
+          payload.energyData.pf,
+          payload.energyData
+        ).catch(e =>
+          console.error('[DB] logHourlyEnergy error:', e.message)
+        ),
+      ]);
 
-    // Hourly Delta Persistence
-    const curTodayCycles = payload.stats.todayCycles;
-    const curBlocks      = payload.stats.actualCount;
+      // Hourly Delta Persistence
+      const curTodayCycles = payload.stats.todayCycles;
+      const curBlocks      = payload.stats.actualCount;
 
-    if (prevPollCycles !== null && prevPollBlocks !== null) {
-      const cyclesDelta = curTodayCycles - prevPollCycles;
-      const blocksDelta = curBlocks - prevPollBlocks;
-      if (cyclesDelta > 0 || blocksDelta > 0) {
-        const activeRec = liveValues['activeRecipeName'] ? String(liveValues['activeRecipeName']).trim() : '';
-        const blkName = liveValues['blockName'] ? String(liveValues['blockName']).trim() : '';
-        let recipeName = 'X-Shape_80MM';
-        if (activeRec && blkName) {
-          recipeName = activeRec === blkName ? activeRec : `${activeRec} / ${blkName}`;
-        } else if (activeRec) {
-          recipeName = activeRec;
-        } else if (blkName) {
-          recipeName = blkName;
+      if (prevPollCycles !== null && prevPollBlocks !== null) {
+        const cyclesDelta = curTodayCycles - prevPollCycles;
+        const blocksDelta = curBlocks - prevPollBlocks;
+        if (cyclesDelta > 0 || blocksDelta > 0) {
+          const activeRec = liveValues['activeRecipeName'] ? String(liveValues['activeRecipeName']).trim() : '';
+          const blkName = liveValues['blockName'] ? String(liveValues['blockName']).trim() : '';
+          let recipeName = 'X-Shape_80MM';
+          if (activeRec && blkName) {
+            recipeName = activeRec === blkName ? activeRec : `${activeRec} / ${blkName}`;
+          } else if (activeRec) {
+            recipeName = activeRec;
+          } else if (blkName) {
+            recipeName = blkName;
+          }
+          const lastCycleTime = safeFloat(liveValues['lastCycleTimeSec']);
+          await dbManager.incrementHourlyProduction(COMPANY_ID,
+            cyclesDelta > 0 ? cyclesDelta : 0,
+            blocksDelta > 0 ? blocksDelta : 0,
+            recipeName,
+            lastCycleTime
+          ).catch(e => console.error('[DB] incrementHourlyProduction error:', e.message));
         }
-        const lastCycleTime = safeFloat(liveValues['lastCycleTimeSec']);
-        dbManager.incrementHourlyProduction(COMPANY_ID,
-          cyclesDelta > 0 ? cyclesDelta : 0,
-          blocksDelta > 0 ? blocksDelta : 0,
-          recipeName,
-          lastCycleTime
-        ).catch(() => {});
       }
+      prevPollCycles = curTodayCycles;
+      prevPollBlocks = curBlocks;
+
+      lastDbWriteAt    = new Date().toISOString();
+      lastDbWriteOk    = true;
+      lastDbWriteError = null;
+
+      alertService.notifyDataRestored(
+        dbManager,
+        COMPANY_ID,
+        `Total Cycles: ${payload.stats.totalCycles}, Today Cycles: ${payload.stats.todayCycles}, Blocks: ${payload.stats.actualCount}`
+      ).catch(() => {});
+    } catch (dbErr) {
+      lastDbWriteOk    = false;
+      lastDbWriteError = dbErr?.message || String(dbErr);
+      console.error('[DB] CRITICAL — Failed to persist PLC poll to PostgreSQL:', lastDbWriteError);
+      alertService.notifyDbWriteFailure(dbManager, COMPANY_ID, lastDbWriteError).catch(() => {});
     }
-    prevPollCycles = curTodayCycles;
-    prevPollBlocks = curBlocks;
     consecutiveErrors = 0;
 
   } catch (err) {
@@ -758,7 +784,7 @@ app.get('/api/data', optionalAuth, async (req, res) => {
   payload.stats.machinesRunning = payload.machines.filter(m => m.status === 'running').length;
   payload.stats.machinesStopped = payload.machines.filter(m => m.status === 'stopped').length;
 
-  // Merge stored DB data on top of live values
+  // ── DB-FIRST DISPLAY: Always read persisted production metrics from PostgreSQL ──
   try {
     const [stored, globalTotal, todayHourly] = await Promise.all([
       dbManager.getTodayStats(companyId),
@@ -767,23 +793,33 @@ app.get('/api/data', optionalAuth, async (req, res) => {
     ]);
 
     if (stored) {
-      if (!payload.plcConnected) {
-        payload.stats.actualCount     = Math.max(payload.stats.actualCount, stored.production);
-        payload.stats.dailyProduction = payload.stats.actualCount;
-        payload.stats.todayCycles     = Math.max(payload.stats.todayCycles, stored.cycles);
-      }
+      payload.stats.actualCount          = stored.production;
+      payload.stats.dailyProduction      = stored.production;
+      payload.stats.todayCycles          = stored.cycles;
       payload.stats.totalDowntimeMinutes = stored.downtime || 0;
+      payload.stats.totalCycles          = stored.cumulativeCycles > 0
+        ? stored.cumulativeCycles
+        : (globalTotal || 0);
+    } else {
+      payload.stats.actualCount          = 0;
+      payload.stats.dailyProduction      = 0;
+      payload.stats.todayCycles          = 0;
+      payload.stats.totalCycles          = globalTotal || 0;
     }
 
     payload.stats.hourlyBreakdown = todayHourly || {};
-
-    payload.stats.totalCycles = payload.stats.totalCycles > 0
-      ? payload.stats.totalCycles
-      : globalTotal;
-
   } catch (err) {
-    console.error('[API] Error merging DB stats:', err.message);
+    console.error('[API] Error reading persisted DB stats:', err.message);
   }
+
+  payload.persistence = {
+    dbFirst: true,
+    lastDbWriteAt,
+    lastDbWriteOk,
+    lastDbWriteError,
+    realPlcConnected: plcConnected,
+    lastPollAt,
+  };
 
   try {
     const energyHist = await dbManager.getEnergyHistory(companyId);
@@ -1165,6 +1201,75 @@ app.post('/api/auth/login', async (req, res) => {
   res.json({ success: true, token, user: { name: user.username, role: user.role, clientId: user.clientId } });
 });
 
+/** Admin — Persistence & Email Alert Status */
+app.get('/api/admin/alert-status', requireAuth, async (req, res) => {
+  if (req.user.role !== 'admin') return res.sendStatus(403);
+  try {
+    const [missingCheck, recentAlerts] = await Promise.all([
+      dbManager.getMissingDates(COMPANY_ID, 7),
+      dbManager.getRecentAlerts(20),
+    ]);
+    res.json({
+      success: true,
+      alertService: alertService.getStatus(),
+      persistence: {
+        dbFirst: true,
+        realPlcConnected: plcConnected,
+        lastPollAt,
+        lastDbWriteAt,
+        lastDbWriteOk,
+        lastDbWriteError,
+      },
+      dbCheck: missingCheck,
+      recentAlerts,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/** Admin — Send a test email alert immediately */
+app.post('/api/admin/test-email-alert', requireAuth, async (req, res) => {
+  if (req.user.role !== 'admin') return res.sendStatus(403);
+  try {
+    const result = await alertService.sendTestEmail(dbManager, req.body ? req.body.to : null);
+    res.json({ success: result.sent, ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/** Admin — Trigger persistence watchdog check manually */
+app.post('/api/admin/check-persistence', requireAuth, async (req, res) => {
+  if (req.user.role !== 'admin') return res.sendStatus(403);
+  try {
+    const result = await alertService.runPersistenceWatchdog(dbManager, () => ({
+      companyId: COMPANY_ID,
+      plcConnected,
+      lastPollAt,
+      lastDbWriteAt,
+      lastDbWriteOk,
+      lastDbWriteError,
+    }));
+    res.json({ success: true, result });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/** Health check endpoint */
+app.get('/api/health', (_req, res) => {
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    service: 'bricks-backend',
+    dbFirst: true,
+    realPlcConnected: plcConnected,
+    lastDbWriteAt,
+    lastDbWriteOk,
+  });
+});
+
 /** Catch-all → Flutter SPA */
 app.get('*', (_req, res) => res.sendFile(path.join(webBuildPath, 'index.html')));
 
@@ -1179,6 +1284,15 @@ app.listen(PORT, async () => {
 
   cachedTargetCount = await dbManager.getClientTargetCount(COMPANY_ID).catch(() => 5000);
   console.log(`[SERVER] Target count for ${COMPANY_ID}: ${cachedTargetCount}`);
+
+  alertService.startWatchdog(dbManager, () => ({
+    companyId: COMPANY_ID,
+    plcConnected,
+    lastPollAt,
+    lastDbWriteAt,
+    lastDbWriteOk,
+    lastDbWriteError,
+  }));
 
   console.log(`[PLC] Starting self-healing OPC-UA poll loop for ${config.opcEndpoint}...`);
   startPollLoop();

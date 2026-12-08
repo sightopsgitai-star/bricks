@@ -90,6 +90,19 @@ async function loadHistory() {
       );
     `);
 
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS email_alert_logs (
+        id         SERIAL       PRIMARY KEY,
+        client_id  VARCHAR(50),
+        alert_key  VARCHAR(150) UNIQUE,
+        alert_type VARCHAR(50),
+        recipient  TEXT,
+        subject    TEXT,
+        details    TEXT,
+        sent_at    TIMESTAMP    DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+
     // Ensure cumulative tracking columns exist in production_history table
     await client.query('ALTER TABLE production_history ADD COLUMN IF NOT EXISTS cumulative_cycles INTEGER DEFAULT 0');
     await client.query('ALTER TABLE production_history ADD COLUMN IF NOT EXISTS cumulative_blocks INTEGER DEFAULT 0');
@@ -224,28 +237,43 @@ async function updateToday(stats, clientId = DEFAULT_CLIENT_ID) {
     const downtime = toInt(stats.totalDowntimeMinutes);
     const efficiency = toFloat(stats.overallEfficiency);
     const machineCount = toInt(stats.machinesRunning) + toInt(stats.machinesStopped);
+    const cumCycles = toInt(stats.cumulativeCycles || stats.totalCycles);
+    const cumBlocks = toInt(stats.cumulativeBlocks);
 
-    await client.query(
+    // Strictly persistent & monotonic upsert: never overwrite persisted production/cycles with 0
+    const res = await client.query(
       `INSERT INTO production_history
          (client_id, date, production, cycles, block_count, downtime, efficiency, machines, hourly_data, cumulative_cycles, cumulative_blocks)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        ON CONFLICT (client_id, date) DO UPDATE SET
-         production        = EXCLUDED.production,
-         cycles            = EXCLUDED.cycles,
-         block_count       = EXCLUDED.block_count,
-         downtime          = EXCLUDED.downtime,
-         efficiency        = EXCLUDED.efficiency,
-         machines          = EXCLUDED.machines,
-         hourly_data       = EXCLUDED.hourly_data,
-         cumulative_cycles = EXCLUDED.cumulative_cycles,
-         cumulative_blocks = EXCLUDED.cumulative_blocks`,
+         production        = GREATEST(COALESCE(production_history.production, 0), EXCLUDED.production),
+         cycles            = GREATEST(COALESCE(production_history.cycles, 0), EXCLUDED.cycles),
+         block_count       = GREATEST(COALESCE(production_history.block_count, 0), EXCLUDED.block_count),
+         downtime          = GREATEST(COALESCE(production_history.downtime, 0), EXCLUDED.downtime),
+         efficiency        = CASE WHEN EXCLUDED.efficiency > 0 THEN EXCLUDED.efficiency ELSE production_history.efficiency END,
+         machines          = GREATEST(COALESCE(production_history.machines, 0), EXCLUDED.machines),
+         hourly_data       = CASE WHEN EXCLUDED.hourly_data IS NOT NULL AND EXCLUDED.hourly_data::text <> '{}' THEN EXCLUDED.hourly_data ELSE production_history.hourly_data END,
+         cumulative_cycles = GREATEST(COALESCE(production_history.cumulative_cycles, 0), EXCLUDED.cumulative_cycles),
+         cumulative_blocks = GREATEST(COALESCE(production_history.cumulative_blocks, 0), EXCLUDED.cumulative_blocks)
+       RETURNING *`,
       [
         clientId, todayDate, dailyProduction, todayCycles, actualCount, downtime, efficiency, machineCount, stats.hourlyBreakdown || {},
-        toInt(stats.cumulativeCycles), toInt(stats.cumulativeBlocks)
+        cumCycles, cumBlocks
       ]
     );
+
+    // Invalidate read caches immediately after DB commit so UI always reads the newly persisted DB row
+    delete todayStatsCache[clientId];
+    delete globalTotalCyclesCache[clientId];
+    delete reportDataCache[clientId];
+    delete reportDataCache['all'];
+    delete reportSummaryCache[clientId];
+    delete reportSummaryCache['all'];
+
+    return res.rows[0] || null;
   } catch (err) {
     console.error(`[DB] Failed to update today for ${clientId}:`, err.message);
+    throw err;
   } finally {
     client.release();
   }
@@ -518,12 +546,15 @@ async function getTodayStats(clientId = DEFAULT_CLIENT_ID) {
     if (res.rows.length > 0) {
       const r = res.rows[0];
       result = {
-        production: r.production,
-        cycles: r.cycles,
-        blockCount: r.block_count,
-        downtime: r.downtime,
-        efficiency: parseFloat(r.efficiency),
-        machines: r.machines,
+        date: todayDate,
+        production: toInt(r.production),
+        cycles: toInt(r.cycles),
+        blockCount: toInt(r.block_count),
+        cumulativeCycles: toInt(r.cumulative_cycles),
+        cumulativeBlocks: toInt(r.cumulative_blocks),
+        downtime: toInt(r.downtime),
+        efficiency: parseFloat(r.efficiency || 0),
+        machines: toInt(r.machines),
         hourly: r.hourly_data
       };
     }
@@ -1282,6 +1313,108 @@ async function getLastKnownRecipeName(clientId = DEFAULT_CLIENT_ID) {
   return null;
 }
 
+async function getMissingDates(clientId = DEFAULT_CLIENT_ID, lookbackDays = 7) {
+  const today = new Date();
+  const todayDate = formatLocalDate(today);
+  const yesterday = new Date(today);
+  yesterday.setDate(yesterday.getDate() - 1);
+  const yesterdayDate = formatLocalDate(yesterday);
+
+  const start = new Date(today);
+  start.setDate(start.getDate() - lookbackDays);
+  const startDate = formatLocalDate(start);
+
+  const [histRes, lastRes, msRes] = await Promise.all([
+    pool.query(
+      `SELECT date FROM production_history WHERE client_id = $1 AND date >= $2 ORDER BY date ASC`,
+      [clientId, startDate]
+    ),
+    pool.query(
+      `SELECT date FROM production_history WHERE client_id = $1 ORDER BY date DESC LIMIT 1`,
+      [clientId]
+    ),
+    pool.query(
+      `SELECT MAX(last_updated) AS last_updated FROM machine_stats WHERE client_id = $1`,
+      [clientId]
+    ),
+  ]);
+
+  const storedSet = new Set(
+    histRes.rows.map(r => (r.date instanceof Date ? formatDbDateOnly(r.date) : String(r.date).slice(0, 10)))
+  );
+
+  const missingDates = [];
+  for (let i = lookbackDays; i >= 1; i--) {
+    const d = new Date(today);
+    d.setDate(d.getDate() - i);
+    const ds = formatLocalDate(d);
+    if (!storedSet.has(ds)) {
+      missingDates.push(ds);
+    }
+  }
+
+  const lastStoredDate = lastRes.rows.length > 0
+    ? (lastRes.rows[0].date instanceof Date ? formatDbDateOnly(lastRes.rows[0].date) : String(lastRes.rows[0].date).slice(0, 10))
+    : null;
+
+  return {
+    todayDate,
+    yesterdayDate,
+    hasTodayRow: storedSet.has(todayDate),
+    missingDates,
+    lastStoredDate,
+    lastMachineUpdateAt: msRes.rows[0]?.last_updated || null,
+  };
+}
+
+async function hasAlertBeenSent(alertKey, cooldownMinutes = 360) {
+  try {
+    const res = await pool.query(
+      `SELECT sent_at FROM email_alert_logs WHERE alert_key = $1`,
+      [alertKey]
+    );
+    if (res.rows.length === 0) return false;
+    const sentAt = new Date(res.rows[0].sent_at).getTime();
+    return (Date.now() - sentAt) < cooldownMinutes * 60 * 1000;
+  } catch (err) {
+    console.error('[DB] Error checking email_alert_logs:', err.message);
+    return false;
+  }
+}
+
+async function recordAlertSent(clientId, alertKey, alertType, recipient, subject, details) {
+  try {
+    await pool.query(
+      `INSERT INTO email_alert_logs (client_id, alert_key, alert_type, recipient, subject, details, sent_at)
+       VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
+       ON CONFLICT (alert_key) DO UPDATE SET
+         recipient = EXCLUDED.recipient,
+         subject   = EXCLUDED.subject,
+         details   = EXCLUDED.details,
+         sent_at   = CURRENT_TIMESTAMP`,
+      [clientId, alertKey, alertType, recipient, subject, details]
+    );
+  } catch (err) {
+    console.error('[DB] Error recording email_alert_logs:', err.message);
+  }
+}
+
+async function getRecentAlerts(limit = 20) {
+  try {
+    const res = await pool.query(
+      `SELECT id, client_id, alert_key, alert_type, recipient, subject, sent_at
+       FROM email_alert_logs
+       ORDER BY sent_at DESC
+       LIMIT $1`,
+      [limit]
+    );
+    return res.rows;
+  } catch (err) {
+    console.error('[DB] Error reading email_alert_logs:', err.message);
+    return [];
+  }
+}
+
 // ── Exports ───────────────────────────────────────────────────────────────────
 
 module.exports = {
@@ -1319,5 +1452,9 @@ module.exports = {
   getLastKnownEnergy,
   getTodayHourlyBreakdown,
   getLastKnownRecipeName,
+  getMissingDates,
+  hasAlertBeenSent,
+  recordAlertSent,
+  getRecentAlerts,
   pool
 };
