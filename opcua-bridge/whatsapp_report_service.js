@@ -13,7 +13,7 @@ const https = require('https');
  */
 
 const DEFAULT_REPORT_TIME_IST = '18:00';
-const DEFAULT_PHONES = ['919663204842', '919019743715'];
+const DEFAULT_PHONES = ['919663204842'];
 
 let schedulerTimer = null;
 let lastRunAt = null;
