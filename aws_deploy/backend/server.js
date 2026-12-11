@@ -14,9 +14,10 @@ const {
   DataType,
 } = require('node-opcua');
 
-const config       = require('./opc_config');
-const dbManager    = require('./db_manager');
-const alertService = require('./alert_service');
+const config          = require('./opc_config');
+const dbManager       = require('./db_manager');
+const alertService    = require('./alert_service');
+const whatsappService = require('./whatsapp_report_service');
 
 // ─── Express Setup ──────────────────────────────────────────────────────────
 
@@ -1380,6 +1381,41 @@ app.post('/api/admin/check-persistence', requireAuth, async (req, res) => {
   }
 });
 
+/** Admin — Daily WhatsApp Report Status & Preview */
+app.get('/api/admin/whatsapp-status', requireAuth, async (req, res) => {
+  if (req.user.role !== 'admin') return res.sendStatus(403);
+  try {
+    const status = await whatsappService.getStatus(dbManager, () => ({
+      companyId: COMPANY_ID,
+      plcConnected,
+      lastPollAt,
+      lastDbWriteAt,
+    }));
+    res.json({ success: true, ...status });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/** Admin — Send Today's Daily WhatsApp Report Immediately */
+app.post('/api/admin/send-daily-whatsapp', requireAuth, async (req, res) => {
+  if (req.user.role !== 'admin') return res.sendStatus(403);
+  try {
+    const body = req.body || {};
+    const overrideRecipients = (body.phone && body.apikey)
+      ? [{ phone: body.phone, apikey: body.apikey }]
+      : null;
+    const result = await whatsappService.sendDailyReport(
+      dbManager,
+      () => ({ companyId: COMPANY_ID, plcConnected, lastPollAt, lastDbWriteAt }),
+      { force: true, overrideRecipients }
+    );
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 /** Health check endpoint */
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -1415,6 +1451,13 @@ app.listen(PORT, async () => {
     lastDbWriteAt,
     lastDbWriteOk,
     lastDbWriteError,
+  }));
+
+  whatsappService.startScheduler(dbManager, () => ({
+    companyId: COMPANY_ID,
+    plcConnected,
+    lastPollAt,
+    lastDbWriteAt,
   }));
 
   console.log(`[PLC] Starting self-healing OPC-UA poll loop for ${config.opcEndpoint}...`);
