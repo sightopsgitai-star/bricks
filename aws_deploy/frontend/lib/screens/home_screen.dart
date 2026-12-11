@@ -34,10 +34,14 @@ class _HomeScreenState extends State<HomeScreen> {
           final running = machines.where((m) => m.status == MachineStatus.running).length;
           final stopped = machines.where((m) => m.status == MachineStatus.stopped).length;
 
-          if (running == total) {
+          if (running > 0) {
             _wasAllActive = true;
             _popupShown = false;
-          } else if (_wasAllActive && stopped == total && !_popupShown && !_isDialogOpen) {
+            if (_isDialogOpen && Navigator.canPop(context)) {
+              _isDialogOpen = false;
+              Navigator.pop(context);
+            }
+          } else if (_wasAllActive && running == 0 && stopped == total && !_popupShown && !_isDialogOpen) {
             _popupShown = true;
             _wasAllActive = false;
             _isDialogOpen = true;
@@ -208,19 +212,43 @@ class _HomeScreenState extends State<HomeScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  company?.name ?? 'Industrial Dashboard',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                  ),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      '${company?.name ?? 'Industrial'} — Wet Area Line',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 18,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: Colors.cyanAccent.withValues(alpha: 0.2),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: Colors.cyanAccent.withValues(alpha: 0.5)),
+                      ),
+                      child: const Text(
+                        'WET AREA • 13 MACHINES',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 10,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  company?.location ?? '',
+                  '${company?.location ?? 'BM6 ECO'} • Wet-Side Moulding, Vibration & Stacking',
                   style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.8),
+                    color: Colors.white.withValues(alpha: 0.85),
                     fontSize: 13,
                   ),
                 ),

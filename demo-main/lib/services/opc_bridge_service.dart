@@ -74,10 +74,13 @@ class OpcBridgeService {
       );
 
       final alerts = _parseAlerts(json['alerts'] as List<dynamic>? ?? []);
+      final dryAreaJson = json['dryArea'] as Map<String, dynamic>?;
+      final dryArea = dryAreaJson != null ? DryAreaData.fromJson(dryAreaJson) : const DryAreaData();
 
       return {
         'machines': machines,
         'stats': stats,
+        'dryArea': dryArea,
         'alerts': alerts,
         'plcConnected': json['plcConnected'] as bool? ?? false,
         'lastUpdated': DateTime.now(),
@@ -149,6 +152,78 @@ class OpcBridgeService {
       totalDowntimeMinutes: 0,
       totalCycles: 0,
       dailyRecords: [],
+    );
+  }
+
+  /// Fetches historical Dry Area (Grabber/Packaging) report data from /api/reports/dry-area.
+  Future<DryAreaReportData> fetchDryAreaReports(String companyId) async {
+    try {
+      final uri = Uri.parse('${ApiConfig.dryAreaReportsEndpoint}?company=$companyId');
+      final response = await _client.get(uri, headers: _headers);
+
+      if (response.statusCode == 200) {
+        final body = jsonDecode(response.body) as Map<String, dynamic>;
+        final records = body['data'] as List<dynamic>? ?? [];
+        final summary = body['summary'] as Map<String, dynamic>? ?? {};
+
+        final dailyRecords = records.map((r) => _parseDryAreaDailyRecord(r)).toList()
+          ..sort((a, b) => a.date.compareTo(b.date));
+
+        return DryAreaReportData(
+          companyId: companyId,
+          companyName: 'SLV',
+          startDate: dailyRecords.isNotEmpty ? dailyRecords.first.date : DateTime.now(),
+          endDate: dailyRecords.isNotEmpty ? dailyRecords.last.date : DateTime.now(),
+          dailyRecords: dailyRecords,
+          totalPalletsPicked: (summary['totalPalletsPicked'] as num? ?? 0).toInt(),
+          totalPackagingBlocks: (summary['totalPackagingBlocks'] as num? ?? 0).toInt(),
+          totalPackagingCount: (summary['totalPackagingCount'] as num? ?? 0).toInt(),
+          totalPickingBlocks: (summary['totalPickingBlocks'] as num? ?? 0).toInt(),
+          avgBlocksPerGrabber: (summary['avgBlocksPerGrabber'] as num? ?? 0).toInt(),
+        );
+      }
+    } catch (e) {
+      if (kDebugMode) print('[BRIDGE] Error fetching dry area reports: $e');
+    }
+
+    return DryAreaReportData(
+      companyId: companyId,
+      companyName: 'SLV',
+      startDate: DateTime.now(),
+      endDate: DateTime.now(),
+      dailyRecords: const [],
+      totalPalletsPicked: 0,
+      totalPackagingBlocks: 0,
+      totalPackagingCount: 0,
+      totalPickingBlocks: 0,
+      avgBlocksPerGrabber: 0,
+    );
+  }
+
+  DryAreaDailyRecord _parseDryAreaDailyRecord(dynamic r) {
+    DateTime date;
+    try {
+      final s = r['date'].toString();
+      final parts = s.split('T')[0].split('-');
+      if (parts.length == 3) {
+        date = DateTime(int.parse(parts[0]), int.parse(parts[1]), int.parse(parts[2]));
+      } else {
+        date = DateTime.parse(s).toLocal();
+      }
+    } catch (_) {
+      date = DateTime.now();
+    }
+    final bpg = (r['blocksPerGrabber'] as num? ?? 0).toInt();
+    final tpk = (r['totalPickingBlocks'] as num? ?? 0).toInt();
+    return DryAreaDailyRecord(
+      date: date,
+      blocksPerGrabber: bpg,
+      palletsPicked: (r['palletsPicked'] as num? ?? 0).toInt(),
+      totalPackagingBlocks: (r['totalPackagingBlocks'] as num? ?? 0).toInt(),
+      totalPackagingCount: (r['totalPackagingCount'] as num? ?? 0).toInt(),
+      totalPickingBlocks: tpk,
+      grabberPicks: (r['grabberPicks'] as num?)?.toInt() ?? (bpg > 0 ? (tpk / bpg).round() : 0),
+      hourlyBreakdown: r['hourly'] is Map ? Map<String, dynamic>.from(r['hourly']) : {},
     );
   }
 

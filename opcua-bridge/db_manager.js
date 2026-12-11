@@ -103,6 +103,38 @@ async function loadHistory() {
       );
     `);
 
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS dry_area_history (
+        id                      SERIAL      PRIMARY KEY,
+        client_id               VARCHAR(50) REFERENCES clients(id) ON DELETE CASCADE,
+        date                    DATE        NOT NULL,
+        blocks_per_grabber      INTEGER     DEFAULT 0,
+        pallets_picked          INTEGER     DEFAULT 0,
+        total_packaging_blocks  INTEGER     DEFAULT 0,
+        total_packaging_count   INTEGER     DEFAULT 0,
+        total_picking_blocks    INTEGER     DEFAULT 0,
+        hourly_data             JSONB       DEFAULT '{}',
+        updated_at              TIMESTAMP   DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(client_id, date)
+      );
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS dry_area_hourly (
+        id                  SERIAL      PRIMARY KEY,
+        client_id           VARCHAR(50) NOT NULL,
+        date                DATE        NOT NULL,
+        hour                INTEGER     NOT NULL,
+        blocks_per_grabber  INTEGER     DEFAULT 0,
+        pallets_picked      INTEGER     DEFAULT 0,
+        packaging_blocks    INTEGER     DEFAULT 0,
+        packaging_count     INTEGER     DEFAULT 0,
+        picking_blocks      INTEGER     DEFAULT 0,
+        updated_at          TIMESTAMP   DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(client_id, date, hour)
+      );
+    `);
+
     // Ensure cumulative tracking columns exist in production_history table
     await client.query('ALTER TABLE production_history ADD COLUMN IF NOT EXISTS cumulative_cycles INTEGER DEFAULT 0');
     await client.query('ALTER TABLE production_history ADD COLUMN IF NOT EXISTS cumulative_blocks INTEGER DEFAULT 0');
@@ -1415,6 +1447,238 @@ async function getRecentAlerts(limit = 20) {
   }
 }
 
+// ── Dry Area Persistence (Grabber / Pallet / Packaging) ──────────────────────
+
+const dryTodayCache = {};
+const dryReportCache = {};
+
+async function updateDryAreaToday(dryStats, clientId = DEFAULT_CLIENT_ID) {
+  if (!dryStats) return null;
+  const now = new Date();
+  const todayDate = formatLocalDate(now);
+  const currentHour = now.getHours();
+
+  const blocksPerGrabber     = toInt(dryStats.blocksPerGrabber);
+  const palletsPicked        = toInt(dryStats.palletsPicked);
+  const totalPackagingBlocks = toInt(dryStats.totalPackagingBlocks);
+  const totalPackagingCount  = toInt(dryStats.totalPackagingCount);
+  const totalPickingBlocks   = toInt(dryStats.totalPickingBlocks);
+
+  if (
+    blocksPerGrabber === 0 &&
+    palletsPicked === 0 &&
+    totalPackagingBlocks === 0 &&
+    totalPackagingCount === 0 &&
+    totalPickingBlocks === 0
+  ) {
+    return null;
+  }
+
+  const client = await pool.connect();
+  try {
+    const res = await client.query(
+      `INSERT INTO dry_area_history
+         (client_id, date, blocks_per_grabber, pallets_picked, total_packaging_blocks, total_packaging_count, total_picking_blocks, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
+       ON CONFLICT (client_id, date) DO UPDATE SET
+         blocks_per_grabber     = CASE WHEN EXCLUDED.blocks_per_grabber > 0 THEN EXCLUDED.blocks_per_grabber ELSE dry_area_history.blocks_per_grabber END,
+         pallets_picked         = GREATEST(COALESCE(dry_area_history.pallets_picked, 0), EXCLUDED.pallets_picked),
+         total_packaging_blocks = GREATEST(COALESCE(dry_area_history.total_packaging_blocks, 0), EXCLUDED.total_packaging_blocks),
+         total_packaging_count  = GREATEST(COALESCE(dry_area_history.total_packaging_count, 0), EXCLUDED.total_packaging_count),
+         total_picking_blocks   = GREATEST(COALESCE(dry_area_history.total_picking_blocks, 0), EXCLUDED.total_picking_blocks),
+         updated_at             = CURRENT_TIMESTAMP
+       RETURNING *`,
+      [clientId, todayDate, blocksPerGrabber, palletsPicked, totalPackagingBlocks, totalPackagingCount, totalPickingBlocks]
+    );
+
+    await client.query(
+      `INSERT INTO dry_area_hourly
+         (client_id, date, hour, blocks_per_grabber, pallets_picked, packaging_blocks, packaging_count, picking_blocks, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP)
+       ON CONFLICT (client_id, date, hour) DO UPDATE SET
+         blocks_per_grabber = CASE WHEN EXCLUDED.blocks_per_grabber > 0 THEN EXCLUDED.blocks_per_grabber ELSE dry_area_hourly.blocks_per_grabber END,
+         pallets_picked     = GREATEST(COALESCE(dry_area_hourly.pallets_picked, 0), EXCLUDED.pallets_picked),
+         packaging_blocks   = GREATEST(COALESCE(dry_area_hourly.packaging_blocks, 0), EXCLUDED.packaging_blocks),
+         packaging_count    = GREATEST(COALESCE(dry_area_hourly.packaging_count, 0), EXCLUDED.packaging_count),
+         picking_blocks     = GREATEST(COALESCE(dry_area_hourly.picking_blocks, 0), EXCLUDED.picking_blocks),
+         updated_at         = CURRENT_TIMESTAMP`,
+      [clientId, todayDate, currentHour, blocksPerGrabber, palletsPicked, totalPackagingBlocks, totalPackagingCount, totalPickingBlocks]
+    );
+
+    delete dryTodayCache[clientId];
+    delete dryReportCache[clientId];
+    delete dryReportCache['all'];
+
+    return res.rows[0] || null;
+  } catch (err) {
+    console.error(`[DB] Failed to update dry_area_history for ${clientId}:`, err.message);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function getDryAreaToday(clientId = DEFAULT_CLIENT_ID) {
+  const cached = dryTodayCache[clientId];
+  const nowTime = Date.now();
+  if (cached && (nowTime - cached.timestamp) < 100) {
+    return cached.data;
+  }
+  try {
+    const todayDate = formatLocalDate();
+    const res = await pool.query(
+      'SELECT * FROM dry_area_history WHERE client_id = $1 AND date = $2',
+      [clientId, todayDate]
+    );
+    let result = null;
+    if (res.rows.length > 0) {
+      const r = res.rows[0];
+      result = {
+        date: todayDate,
+        blocksPerGrabber: toInt(r.blocks_per_grabber),
+        palletsPicked: toInt(r.pallets_picked),
+        totalPackagingBlocks: toInt(r.total_packaging_blocks),
+        totalPackagingCount: toInt(r.total_packaging_count),
+        totalPickingBlocks: toInt(r.total_picking_blocks),
+        updatedAt: r.updated_at,
+      };
+    }
+    dryTodayCache[clientId] = { data: result, timestamp: nowTime };
+    return result;
+  } catch (err) {
+    console.error('[DB] Error fetching dry_area_history today:', err.message);
+    return null;
+  }
+}
+
+async function getDryAreaLatest(clientId = DEFAULT_CLIENT_ID) {
+  try {
+    const res = await pool.query(
+      'SELECT * FROM dry_area_history WHERE client_id = $1 ORDER BY date DESC LIMIT 1',
+      [clientId]
+    );
+    if (res.rows.length === 0) return null;
+    const r = res.rows[0];
+    return {
+      date: r.date instanceof Date ? formatDbDateOnly(r.date) : String(r.date).slice(0, 10),
+      blocksPerGrabber: toInt(r.blocks_per_grabber),
+      palletsPicked: toInt(r.pallets_picked),
+      totalPackagingBlocks: toInt(r.total_packaging_blocks),
+      totalPackagingCount: toInt(r.total_packaging_count),
+      totalPickingBlocks: toInt(r.total_picking_blocks),
+      updatedAt: r.updated_at,
+    };
+  } catch (err) {
+    console.error('[DB] Error fetching latest dry_area_history:', err.message);
+    return null;
+  }
+}
+
+async function getDryAreaReportData(clientId = null) {
+  const cacheKey = clientId || 'all';
+  const cached = dryReportCache[cacheKey];
+  const nowTime = Date.now();
+  if (cached && (nowTime - cached.timestamp) < 5000) {
+    return cached.data;
+  }
+  try {
+    let q = 'SELECT * FROM dry_area_history';
+    const params = [];
+    if (clientId) {
+      q += ' WHERE client_id = $1';
+      params.push(clientId);
+    }
+    q += ' ORDER BY date DESC';
+    const histRes = await pool.query(q, params);
+
+    let hq = "SELECT date, hour, blocks_per_grabber, pallets_picked, packaging_blocks, packaging_count, picking_blocks FROM dry_area_hourly WHERE date >= CURRENT_DATE - INTERVAL '30 days'";
+    const hParams = [];
+    if (clientId) {
+      hq += ' AND client_id = $1';
+      hParams.push(clientId);
+    }
+    const hourlyRes = await pool.query(hq, hParams);
+
+    const hourlyMap = {};
+    hourlyRes.rows.forEach(h => {
+      const d = h.date instanceof Date ? formatDbDateOnly(h.date) : String(h.date).slice(0, 10);
+      const hr = parseInt(h.hour, 10);
+      if (!hourlyMap[d]) hourlyMap[d] = {};
+      hourlyMap[d][hr] = {
+        blocksPerGrabber: toInt(h.blocks_per_grabber),
+        palletsPicked: toInt(h.pallets_picked),
+        packagingBlocks: toInt(h.packaging_blocks),
+        packagingCount: toInt(h.packaging_count),
+        pickingBlocks: toInt(h.picking_blocks),
+      };
+    });
+
+    const result = histRes.rows.map(r => {
+      const d = r.date instanceof Date ? formatDbDateOnly(r.date) : String(r.date).slice(0, 10);
+      const blocksPerGrabber = toInt(r.blocks_per_grabber);
+      const pickingBlocks = toInt(r.total_picking_blocks);
+      const packagingBlocks = toInt(r.total_packaging_blocks);
+      const packagingCount = toInt(r.total_packaging_count);
+      const palletsPicked = toInt(r.pallets_picked);
+      const grabberPicks = blocksPerGrabber > 0 ? Math.round(pickingBlocks / blocksPerGrabber) : 0;
+
+      return {
+        date: d,
+        clientId: r.client_id,
+        blocksPerGrabber,
+        palletsPicked,
+        totalPackagingBlocks: packagingBlocks,
+        totalPackagingCount: packagingCount,
+        totalPickingBlocks: pickingBlocks,
+        grabberPicks,
+        hourly: hourlyMap[d] || {},
+        updatedAt: r.updated_at,
+      };
+    });
+
+    dryReportCache[cacheKey] = { data: result, timestamp: nowTime };
+    return result;
+  } catch (err) {
+    console.error('[DB] Error fetching dry area reports:', err.message);
+    return [];
+  }
+}
+
+async function getDryAreaReportSummary(clientId = null) {
+  try {
+    let q = `SELECT
+      COALESCE(SUM(pallets_picked), 0) AS total_pallets,
+      COALESCE(SUM(total_packaging_blocks), 0) AS total_packaging_blocks,
+      COALESCE(SUM(total_packaging_count), 0) AS total_packaging_count,
+      COALESCE(SUM(total_picking_blocks), 0) AS total_picking_blocks,
+      COALESCE(AVG(NULLIF(blocks_per_grabber, 0)), 0) AS avg_blocks_per_grabber
+     FROM dry_area_history`;
+    const params = [];
+    if (clientId) {
+      q += ' WHERE client_id = $1';
+      params.push(clientId);
+    }
+    const res = await pool.query(q, params);
+    const r = res.rows[0] || {};
+    return {
+      totalPalletsPicked: toInt(r.total_pallets),
+      totalPackagingBlocks: toInt(r.total_packaging_blocks),
+      totalPackagingCount: toInt(r.total_packaging_count),
+      totalPickingBlocks: toInt(r.total_picking_blocks),
+      avgBlocksPerGrabber: Math.round(toFloat(r.avg_blocks_per_grabber)),
+    };
+  } catch (err) {
+    console.error('[DB] Error fetching dry area report summary:', err.message);
+    return {
+      totalPalletsPicked: 0,
+      totalPackagingBlocks: 0,
+      totalPackagingCount: 0,
+      totalPickingBlocks: 0,
+      avgBlocksPerGrabber: 0,
+    };
+  }
+}
+
 // ── Exports ───────────────────────────────────────────────────────────────────
 
 module.exports = {
@@ -1456,5 +1720,10 @@ module.exports = {
   hasAlertBeenSent,
   recordAlertSent,
   getRecentAlerts,
+  updateDryAreaToday,
+  getDryAreaToday,
+  getDryAreaLatest,
+  getDryAreaReportData,
+  getDryAreaReportSummary,
   pool
 };

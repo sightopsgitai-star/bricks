@@ -28,8 +28,10 @@ class _ReportsScreenState extends State<ReportsScreen> {
   TimeOfDay _startTime = const TimeOfDay(hour: 0, minute: 0);
   TimeOfDay _endTime = const TimeOfDay(hour: 23, minute: 59);
   ReportData? _reportData;
+  DryAreaReportData? _dryAreaReportData;
   bool _isLoading = false;
   String? _lastCompanyId;
+  String _selectedArea = 'wet'; // 'wet' or 'dry'
   String _selectedPeriod = 'today';
   String _exportFormat = 'PDF';
   String _selectedRecipe = 'All Recipes';
@@ -51,9 +53,11 @@ class _ReportsScreenState extends State<ReportsScreen> {
     final companyProvider = context.read<CompanyProvider>();
     _lastCompanyId = companyProvider.selectedCompany?.id;
     final reportData = companyProvider.generateReport(_startDate, _endDate);
+    final dryData = companyProvider.generateDryAreaReport(_startDate, _endDate);
 
     setState(() {
       _reportData = reportData;
+      _dryAreaReportData = dryData;
       _isLoading = false;
     });
   }
@@ -77,6 +81,11 @@ class _ReportsScreenState extends State<ReportsScreen> {
         }
         return Column(
           children: [
+            // Industrial Wet Area / Dry Area Report Switcher
+            ResponsiveCenter(
+              maxWidth: 1100,
+              child: _buildAreaReportSwitcher(context),
+            ),
             // Date and time range selector
             ResponsiveCenter(
               maxWidth: 1100,
@@ -86,9 +95,11 @@ class _ReportsScreenState extends State<ReportsScreen> {
             Expanded(
               child: _isLoading
                   ? const Center(child: CircularProgressIndicator())
-                  : _reportData == null
-                  ? _buildEmptyState()
-                  : _buildReportContent(context),
+                  : _selectedArea == 'dry'
+                      ? _buildDryAreaReportContent(context, companyProvider)
+                      : (_reportData == null
+                          ? _buildEmptyState()
+                          : _buildReportContent(context)),
             ),
           ],
         );
@@ -114,9 +125,11 @@ class _ReportsScreenState extends State<ReportsScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            'Report Date Range',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          Text(
+            _selectedArea == 'dry'
+                ? 'Dry Area Report Date Range (Grabber & Packaging)'
+                : 'Wet Area Report Date Range (13 Machines)',
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
           ),
           const SizedBox(height: 12),
           // Date range row
@@ -164,14 +177,16 @@ class _ReportsScreenState extends State<ReportsScreen> {
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: _buildRecipeSelector(_getActiveRecipes()),
-              ),
-            ],
-          ),
+          if (_selectedArea == 'wet') ...[
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: _buildRecipeSelector(_getActiveRecipes()),
+                ),
+              ],
+            ),
+          ],
           const SizedBox(height: 12),
           Wrap(
             spacing: 8,
@@ -1299,6 +1314,460 @@ class _ReportsScreenState extends State<ReportsScreen> {
       }
     }
     return rows;
+  }
+
+  // ── Industrial Wet / Dry Area Report Switcher ──────────────────────────────
+
+  Widget _buildAreaReportSwitcher(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      padding: const EdgeInsets.all(5),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF1E293B) : const Color(0xFFE2E8F0),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: _buildAreaTabButton(
+              label: 'Wet Area Report',
+              subtitle: '13 Machines • Cycles & Blocks',
+              icon: Icons.water_drop_rounded,
+              selected: _selectedArea == 'wet',
+              activeColor: const Color(0xFF1565C0),
+              onTap: () {
+                setState(() => _selectedArea = 'wet');
+                _generateReport();
+              },
+            ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: _buildAreaTabButton(
+              label: 'Dry Area Report',
+              subtitle: 'Grabber • Pallets & Packaging',
+              icon: Icons.inventory_2_rounded,
+              selected: _selectedArea == 'dry',
+              activeColor: const Color(0xFF0E7490),
+              onTap: () {
+                setState(() => _selectedArea = 'dry');
+                _generateReport();
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAreaTabButton({
+    required String label,
+    required String subtitle,
+    required IconData icon,
+    required bool selected,
+    required Color activeColor,
+    required VoidCallback onTap,
+  }) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(9),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: selected ? activeColor : Colors.transparent,
+          borderRadius: BorderRadius.circular(9),
+          boxShadow: selected
+              ? [BoxShadow(color: activeColor.withValues(alpha: 0.3), blurRadius: 8, offset: const Offset(0, 2))]
+              : null,
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 20, color: selected ? Colors.white : (isDark ? Colors.white70 : Colors.blueGrey[700])),
+            const SizedBox(width: 10),
+            Flexible(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.bold,
+                      color: selected ? Colors.white : (isDark ? Colors.white : const Color(0xFF0F172A)),
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  Text(
+                    subtitle,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      color: selected ? Colors.white.withValues(alpha: 0.85) : Colors.grey[600],
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ── Dedicated Dry Area Report Content + PDF / Excel Export ─────────────────
+
+  Widget _buildDryAreaReportContent(BuildContext context, CompanyProvider provider) {
+    final dryReport = _dryAreaReportData ?? provider.generateDryAreaReport(_startDate, _endDate);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final numFmt = NumberFormat('#,##0');
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(16),
+      child: ResponsiveCenter(
+        maxWidth: 1100,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Export toolbar
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: isDark ? const Color(0xFF1E293B) : Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFF0E7490).withValues(alpha: 0.3)),
+              ),
+              child: Wrap(
+                spacing: 12,
+                runSpacing: 10,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Dry Area Production & Packaging Report',
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${dryReport.companyName} • ${_dateFormat.format(_startDate)} to ${_dateFormat.format(_endDate)} (${dryReport.dailyRecords.length} day${dryReport.dailyRecords.length == 1 ? '' : 's'})',
+                        style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+                      ),
+                    ],
+                  ),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      ElevatedButton.icon(
+                        onPressed: () => _exportDryAreaPdf(dryReport),
+                        icon: const Icon(Icons.picture_as_pdf, size: 18),
+                        label: const Text('Export Dry Area PDF'),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF0E7490),
+                          foregroundColor: Colors.white,
+                        ),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: () => _exportDryAreaExcel(dryReport),
+                        icon: const Icon(Icons.table_chart, size: 18),
+                        label: const Text('Export Dry Area Excel'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFF059669),
+                          side: const BorderSide(color: Color(0xFF059669)),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+
+            // Dry Area Summary KPI Grid
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final cols = constraints.maxWidth > 900 ? 5 : (constraints.maxWidth > 600 ? 3 : 2);
+                final kpis = [
+                  ('Pallets Picked', numFmt.format(dryReport.totalPalletsPicked), 'ns=4;i=805', Icons.layers, const Color(0xFF0284C7)),
+                  ('Picking Blocks', numFmt.format(dryReport.totalPickingBlocks), 'ns=4;i=792', Icons.precision_manufacturing, const Color(0xFFD97706)),
+                  ('Packaging Blocks', numFmt.format(dryReport.totalPackagingBlocks), 'ns=4;i=794', Icons.view_in_ar_rounded, const Color(0xFF059669)),
+                  ('Packaging Count', '${numFmt.format(dryReport.totalPackagingCount)} packs', 'ns=4;i=793', Icons.inventory_2, const Color(0xFF0E7490)),
+                  ('Avg Blk / Grabber', '${numFmt.format(dryReport.avgBlocksPerGrabber)} blk', 'ns=4;i=791', Icons.grid_view_rounded, const Color(0xFF7C3AED)),
+                ];
+                return GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: cols,
+                    crossAxisSpacing: 12,
+                    mainAxisSpacing: 12,
+                    childAspectRatio: 1.5,
+                  ),
+                  itemCount: kpis.length,
+                  itemBuilder: (context, i) {
+                    final k = kpis[i];
+                    return Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: isDark ? const Color(0xFF1E293B) : Colors.white,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: k.$5.withValues(alpha: 0.3)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(k.$1, style: TextStyle(fontSize: 12, color: Colors.grey[600], fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis),
+                              ),
+                              Icon(k.$4, size: 18, color: k.$5),
+                            ],
+                          ),
+                          Text(k.$2, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                          Text(k.$3, style: TextStyle(fontSize: 10, fontFamily: 'monospace', color: k.$5)),
+                        ],
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+            const SizedBox(height: 16),
+
+            // Detailed Daily Dry Area Table
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: isDark ? const Color(0xFF1E293B) : Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: isDark ? Colors.white12 : Colors.blueGrey.withValues(alpha: 0.15)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Daily Dry Area Log (Persisted in PostgreSQL)',
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 12),
+                  if (dryReport.dailyRecords.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 28),
+                      child: Center(
+                        child: Column(
+                          children: [
+                            Icon(Icons.inventory_2_outlined, size: 42, color: Colors.grey[400]),
+                            const SizedBox(height: 8),
+                            Text(
+                              'No Dry Area records stored for this date range yet.',
+                              style: TextStyle(color: Colors.grey[600], fontSize: 13.5),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              'Records are saved automatically as soon as PLC Dry Area nodes (ns=4;i=791–805) report data.',
+                              style: TextStyle(color: Colors.grey[500], fontSize: 12),
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                  else
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: DataTable(
+                        headingRowColor: WidgetStateProperty.all(
+                          isDark ? Colors.white.withValues(alpha: 0.06) : const Color(0xFFF1F5F9),
+                        ),
+                        columns: const [
+                          DataColumn(label: Text('Date', style: TextStyle(fontWeight: FontWeight.bold))),
+                          DataColumn(label: Text('Blk / Grabber', style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
+                          DataColumn(label: Text('Pallets Picked', style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
+                          DataColumn(label: Text('Grabber Picks', style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
+                          DataColumn(label: Text('Picking Blocks', style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
+                          DataColumn(label: Text('Packaging Blocks', style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
+                          DataColumn(label: Text('Packs', style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
+                          DataColumn(label: Text('Blk / Pack', style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
+                        ],
+                        rows: dryReport.dailyRecords.reversed.map((r) {
+                          return DataRow(cells: [
+                            DataCell(Text(DateFormat('dd MMM yyyy').format(r.date), style: const TextStyle(fontWeight: FontWeight.w600))),
+                            DataCell(Text(numFmt.format(r.blocksPerGrabber))),
+                            DataCell(Text(numFmt.format(r.palletsPicked))),
+                            DataCell(Text(numFmt.format(r.grabberPicks))),
+                            DataCell(Text(numFmt.format(r.totalPickingBlocks))),
+                            DataCell(Text(numFmt.format(r.totalPackagingBlocks), style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF059669)))),
+                            DataCell(Text(numFmt.format(r.totalPackagingCount), style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF0E7490)))),
+                            DataCell(Text(numFmt.format(r.blocksPerPack))),
+                          ]);
+                        }).toList(),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _exportDryAreaPdf(DryAreaReportData report) async {
+    final pdf = pw.Document();
+    final numFmt = NumberFormat('#,##0');
+
+    pdf.addPage(
+      pw.MultiPage(
+        pageFormat: PdfPageFormat.a4.landscape,
+        margin: const pw.EdgeInsets.all(24),
+        build: (context) => [
+          pw.Container(
+            padding: const pw.EdgeInsets.all(14),
+            decoration: pw.BoxDecoration(
+              color: PdfColor.fromHex('#0F2942'),
+              borderRadius: pw.BorderRadius.circular(6),
+            ),
+            child: pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              children: [
+                pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    pw.Text(
+                      '${report.companyName} — DRY AREA PRODUCTION & PACKAGING REPORT',
+                      style: pw.TextStyle(color: PdfColors.white, fontSize: 15, fontWeight: pw.FontWeight.bold),
+                    ),
+                    pw.SizedBox(height: 4),
+                    pw.Text(
+                      'Grabber Picking, Pallet Handling & Packaging (OPC-UA Nodes ns=4;i=791..805)',
+                      style: const pw.TextStyle(color: PdfColors.grey300, fontSize: 10),
+                    ),
+                  ],
+                ),
+                pw.Text(
+                  '${_dateFormat.format(_startDate)} - ${_dateFormat.format(_endDate)}',
+                  style: pw.TextStyle(color: PdfColors.white, fontSize: 11, fontWeight: pw.FontWeight.bold),
+                ),
+              ],
+            ),
+          ),
+          pw.SizedBox(height: 14),
+          pw.Row(
+            mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+            children: [
+              _pdfDryStatBox('Total Pallets Picked', numFmt.format(report.totalPalletsPicked)),
+              _pdfDryStatBox('Total Picking Blocks', numFmt.format(report.totalPickingBlocks)),
+              _pdfDryStatBox('Total Packaging Blocks', numFmt.format(report.totalPackagingBlocks)),
+              _pdfDryStatBox('Total Packs', numFmt.format(report.totalPackagingCount)),
+              _pdfDryStatBox('Avg Blocks / Grabber', numFmt.format(report.avgBlocksPerGrabber)),
+            ],
+          ),
+          pw.SizedBox(height: 16),
+          pw.TableHelper.fromTextArray(
+            headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold, color: PdfColors.white, fontSize: 10),
+            headerDecoration: pw.BoxDecoration(color: PdfColor.fromHex('#0E7490')),
+            cellStyle: const pw.TextStyle(fontSize: 9.5),
+            headers: const [
+              'Date',
+              'Blk / Grabber',
+              'Pallets Picked',
+              'Grabber Picks',
+              'Picking Blocks',
+              'Packaging Blocks',
+              'Packaging Count',
+              'Blk / Pack',
+            ],
+            data: report.dailyRecords.reversed.map((r) => [
+              DateFormat('dd MMM yyyy').format(r.date),
+              numFmt.format(r.blocksPerGrabber),
+              numFmt.format(r.palletsPicked),
+              numFmt.format(r.grabberPicks),
+              numFmt.format(r.totalPickingBlocks),
+              numFmt.format(r.totalPackagingBlocks),
+              numFmt.format(r.totalPackagingCount),
+              numFmt.format(r.blocksPerPack),
+            ]).toList(),
+          ),
+        ],
+      ),
+    );
+
+    final bytes = await pdf.save();
+    await Printing.sharePdf(
+      bytes: bytes,
+      filename: 'Dry_Area_Report_${DateFormat('yyyyMMdd').format(_startDate)}_${DateFormat('yyyyMMdd').format(_endDate)}.pdf',
+    );
+  }
+
+  pw.Widget _pdfDryStatBox(String label, String value) {
+    return pw.Expanded(
+      child: pw.Container(
+        margin: const pw.EdgeInsets.symmetric(horizontal: 4),
+        padding: const pw.EdgeInsets.all(8),
+        decoration: pw.BoxDecoration(
+          border: pw.Border.all(color: PdfColors.grey400),
+          borderRadius: pw.BorderRadius.circular(4),
+        ),
+        child: pw.Column(
+          crossAxisAlignment: pw.CrossAxisAlignment.start,
+          children: [
+            pw.Text(label, style: const pw.TextStyle(fontSize: 8.5, color: PdfColors.grey700)),
+            pw.SizedBox(height: 4),
+            pw.Text(value, style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _exportDryAreaExcel(DryAreaReportData report) async {
+    final excel = Excel.createExcel();
+    final sheet = excel['Dry Area Report'];
+    excel.setDefaultSheet('Dry Area Report');
+    excel.delete('Sheet1');
+
+    sheet.appendRow([
+      TextCellValue('Date'),
+      TextCellValue('Blocks per Grabber (ns=4;i=791)'),
+      TextCellValue('Pallets Picked (ns=4;i=805)'),
+      TextCellValue('Grabber Picks'),
+      TextCellValue('Picking Blocks (ns=4;i=792)'),
+      TextCellValue('Packaging Blocks (ns=4;i=794)'),
+      TextCellValue('Packaging Count (ns=4;i=793)'),
+      TextCellValue('Blocks per Pack'),
+    ]);
+
+    for (final r in report.dailyRecords.reversed) {
+      sheet.appendRow([
+        TextCellValue(DateFormat('yyyy-MM-dd').format(r.date)),
+        IntCellValue(r.blocksPerGrabber),
+        IntCellValue(r.palletsPicked),
+        IntCellValue(r.grabberPicks),
+        IntCellValue(r.totalPickingBlocks),
+        IntCellValue(r.totalPackagingBlocks),
+        IntCellValue(r.totalPackagingCount),
+        IntCellValue(r.blocksPerPack),
+      ]);
+    }
+
+    final fileBytes = excel.encode();
+    if (fileBytes != null) {
+      final blob = html.Blob([Uint8List.fromList(fileBytes)]);
+      final url = html.Url.createObjectUrlFromBlob(blob);
+      html.AnchorElement(href: url)
+        ..setAttribute('download', 'Dry_Area_Report_${DateFormat('yyyyMMdd').format(_startDate)}_${DateFormat('yyyyMMdd').format(_endDate)}.xlsx')
+        ..click();
+      html.Url.revokeObjectUrl(url);
+    }
   }
 }
 

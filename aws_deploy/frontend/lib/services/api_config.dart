@@ -32,6 +32,7 @@ class ApiConfig {
   static String get rawEndpoint => '$bridgeBaseUrl/api/raw';
   static String get configEndpoint => '$bridgeBaseUrl/api/config';
   static String get reportsEndpoint => '$bridgeBaseUrl/api/reports';
+  static String get dryAreaReportsEndpoint => '$bridgeBaseUrl/api/reports/dry-area';
   static String alertReadEndpoint(String id) => '$bridgeBaseUrl/api/alerts/$id/read';
   static String alertResolveEndpoint(String id) => '$bridgeBaseUrl/api/alerts/$id/resolve';
 }

@@ -80,9 +80,11 @@ class CompanyProvider extends ChangeNotifier {
   Company? _selectedCompany;
   List<Machine> _machines = [];
   ProductionStats? _stats;
+  DryAreaData _dryArea = const DryAreaData();
   List<Alert> _alerts = [];
   ProfileData? _profileData;
   ReportData? _reportData;
+  DryAreaReportData? _dryAreaReportData;
 
   bool _isLoading = false;
   bool _isPlcConnected = false;
@@ -96,10 +98,12 @@ class CompanyProvider extends ChangeNotifier {
   Company? get selectedCompany => _selectedCompany;
   List<Machine> get machines => _machines;
   ProductionStats? get stats => _stats;
+  DryAreaData get dryArea => _dryArea;
   List<Alert> get alerts => _alerts;
   List<Alert> get unreadAlerts => _alerts.where((a) => !a.isRead).toList();
   ProfileData? get profileData => _profileData;
   ReportData? get reportData => _reportData;
+  DryAreaReportData? get dryAreaReportData => _dryAreaReportData;
   bool get isLoading => _isLoading;
   bool get isPlcConnected => _isPlcConnected;
   bool get isDataStale => _isDataStale;
@@ -167,6 +171,7 @@ class CompanyProvider extends ChangeNotifier {
       final result = await _bridgeService.fetchDashboardData(_selectedCompany!.id);
       _machines         = result['machines'] as List<Machine>? ?? _machines;
       _stats            = result['stats']    as ProductionStats? ?? _stats;
+      _dryArea          = result['dryArea']  as DryAreaData? ?? _dryArea;
       _alerts           = result['alerts']   as List<Alert>? ?? [];
       _isPlcConnected   = result['plcConnected'] as bool? ?? false;
       _lastUpdated      = result['lastUpdated'] as DateTime?;
@@ -183,8 +188,14 @@ class CompanyProvider extends ChangeNotifier {
   Future<void> fetchHistory() async {
     if (_selectedCompany == null) return;
     try {
-      final data = await _bridgeService.fetchReports(_selectedCompany!.id);
-      _reportData = data.copyWith(companyName: _selectedCompany!.name);
+      final results = await Future.wait([
+        _bridgeService.fetchReports(_selectedCompany!.id),
+        _bridgeService.fetchDryAreaReports(_selectedCompany!.id),
+      ]);
+      final wetData = results[0] as ReportData;
+      final dryData = results[1] as DryAreaReportData;
+      _reportData = wetData.copyWith(companyName: _selectedCompany!.name);
+      _dryAreaReportData = dryData.copyWith(companyName: _selectedCompany!.name);
       notifyListeners();
     } catch (e) {
       debugPrint('Error fetching history: $e');
@@ -214,6 +225,7 @@ class CompanyProvider extends ChangeNotifier {
       usageStats: const UsageStats(totalAlerts: 0, monthlyDowntimeMinutes: 0, efficiencyPercent: 0),
     );
     _reportData = null;
+    _dryAreaReportData = null;
     notifyListeners();
     _fetchLiveData();
     fetchHistory();
@@ -287,6 +299,53 @@ class CompanyProvider extends ChangeNotifier {
       averageEfficiency:    avgEff,
       totalDowntimeMinutes: filtered.fold(0, (s, r) => s + r.downtimeMinutes),
       totalCycles:          totalCycles,
+    );
+  }
+
+  DryAreaReportData generateDryAreaReport(DateTime start, DateTime end) {
+    final base = _dryAreaReportData;
+    if (base == null) {
+      return DryAreaReportData(
+        companyId: _selectedCompany?.id ?? 'none',
+        companyName: _selectedCompany?.name ?? 'SLV',
+        startDate: start,
+        endDate: end,
+        dailyRecords: const [],
+        totalPalletsPicked: 0,
+        totalPackagingBlocks: 0,
+        totalPackagingCount: 0,
+        totalPickingBlocks: 0,
+        avgBlocksPerGrabber: 0,
+      );
+    }
+
+    final startDay = DateTime(start.year, start.month, start.day);
+    final endDay   = DateTime(end.year, end.month, end.day, 23, 59, 59);
+
+    final filtered = base.dailyRecords
+        .where((r) => !r.date.isBefore(startDay) && !r.date.isAfter(endDay))
+        .toList();
+
+    final totalPallets = filtered.fold(0, (s, r) => s + r.palletsPicked);
+    final totalPkgBlocks = filtered.fold(0, (s, r) => s + r.totalPackagingBlocks);
+    final totalPkgCount = filtered.fold(0, (s, r) => s + r.totalPackagingCount);
+    final totalPickBlocks = filtered.fold(0, (s, r) => s + r.totalPickingBlocks);
+    final nonZeroBpg = filtered.where((r) => r.blocksPerGrabber > 0).toList();
+    final avgBpg = nonZeroBpg.isEmpty
+        ? 0
+        : (nonZeroBpg.fold(0, (s, r) => s + r.blocksPerGrabber) / nonZeroBpg.length).round();
+
+    return DryAreaReportData(
+      companyId: base.companyId,
+      companyName: base.companyName,
+      startDate: start,
+      endDate: end,
+      dailyRecords: filtered,
+      totalPalletsPicked: totalPallets,
+      totalPackagingBlocks: totalPkgBlocks,
+      totalPackagingCount: totalPkgCount,
+      totalPickingBlocks: totalPickBlocks,
+      avgBlocksPerGrabber: avgBpg,
     );
   }
 

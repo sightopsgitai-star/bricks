@@ -115,22 +115,29 @@ module.exports = {
     { key: 'stopBit_SV011',   nodeId: 'ns=4;i=551', label: 'Stacker Vertical Stop Bit',      unit: '', dataType: 'Boolean', machineId: 'SV-011'   },
     { key: 'stopBit_SH012',   nodeId: 'ns=4;i=540', label: 'Stacker Horizontal Stop Bit',    unit: '', dataType: 'Boolean', machineId: 'SH-012'   },
     { key: 'stopBit_RCC013',  nodeId: 'ns=4;i=496', label: 'Rack Chain Stop Bit',            unit: '', dataType: 'Boolean', machineId: 'RCC-013'  },
+
+    // ── Dry Area Nodes (Grabber / Cuber / Pallet / Packaging Line) ────────
+    { key: 'dryBlocksPerGrabber',     nodeId: 'ns=4;i=791', label: 'No. of Blocks per Grabber Picking',            unit: 'blocks',  dataType: 'Int16', area: 'dry' },
+    { key: 'dryPalletsPicked',        nodeId: 'ns=4;i=805', label: 'No. of Pallets Picked Up',                     unit: 'pallets', dataType: 'Int16', area: 'dry' },
+    { key: 'dryTotalPackagingBlocks', nodeId: 'ns=4;i=794', label: 'Total Grabber Packaging Block Count',          unit: 'blocks',  dataType: 'Int16', area: 'dry' },
+    { key: 'dryTotalPackagingCount',  nodeId: 'ns=4;i=793', label: 'Total Grabber Packaging Count',                unit: 'packs',   dataType: 'Int16', area: 'dry' },
+    { key: 'dryTotalPickingBlocks',   nodeId: 'ns=4;i=792', label: 'Total Grabber Picking Blocks Count As Of Now', unit: 'blocks',  dataType: 'Int16', area: 'dry' },
   ],
 
-  // ── Machine Registry (13 machines) ───────────────────────────────────────
+  // ── Machine Registry (13 Wet Area machines) ──────────────────────────────
   machines: [
-    { id: 'BH-001',   name: 'Board Hopper',           type: 'Vibrator',   motorCurrentKey: 'mainVibratorMotorCurrent',      speedKey: 'mainVibratorActualSpeed',      runBitKey: 'runBit_BH001',   vfdFaultKey: 'vfdFault_BH001',  stopBitKey: 'stopBit_BH001'   },
-    { id: 'BFC-002',  name: 'Board Feeder Conveyor',   type: 'Conveyor',   motorCurrentKey: 'boardFeederMotorCurrent',       speedKey: 'boardFeederActualSpeed',       runBitKey: 'runBit_BFC002',  vfdFaultKey: 'vfdFault_BFC002', stopBitKey: 'stopBit_BFC002'  },
-    { id: 'BMH-003',  name: 'Base Mix Hopper',         type: 'Hopper',     motorCurrentKey: null,                            speedKey: null,                           runBitKey: 'runBit_BMH003',  vfdFaultKey: null,              stopBitKey: null              },
-    { id: 'BMFB-004', name: 'Base Mix Filler Box',     type: 'Filler Box', motorCurrentKey: null,                            speedKey: null,                           runBitKey: 'runBit_BMFB004', vfdFaultKey: null,              stopBitKey: 'stopBit_BMFB004' },
-    { id: 'M-005',    name: 'Mould',                   type: 'Mould',      motorCurrentKey: null,                            speedKey: null,                           runBitKey: 'runBit_M005',    vfdFaultKey: null,              stopBitKey: 'stopBit_M005'    },
-    { id: 'TH-006',   name: 'Tamper Head',             type: 'Vibrator',   motorCurrentKey: 'tamperHeadVibratorCurrent',     speedKey: 'tamperHeadVibratorActualSpeed',runBitKey: 'runBit_TH006',   vfdFaultKey: 'vfdFault_TH006',  stopBitKey: 'stopBit_TH006'   },
-    { id: 'FMH-007',  name: 'Face Mix Hopper',         type: 'Hopper',     motorCurrentKey: null,                            speedKey: null,                           runBitKey: 'runBit_FMH007',  vfdFaultKey: null,              stopBitKey: null              },
-    { id: 'FMFB-008', name: 'Face Mix Filler Box',     type: 'Filler Box', motorCurrentKey: null,                            speedKey: null,                           runBitKey: 'runBit_FMFB008', vfdFaultKey: null,              stopBitKey: 'stopBit_FMFB008' },
-    { id: 'FMTL-009', name: 'Face Mix Table Lifter',   type: 'Lifter',     motorCurrentKey: null,                            speedKey: null,                           runBitKey: 'runBit_FMTL009', vfdFaultKey: null,              stopBitKey: 'stopBit_FMTL009' },
-    { id: 'VBC-010',  name: 'V-Belt Conveyor',         type: 'Conveyor',   motorCurrentKey: 'vBeltMotorCurrent',             speedKey: 'vBeltActualSpeed',             runBitKey: 'runBit_VBC010',  vfdFaultKey: 'vfdFault_VBC010', stopBitKey: 'stopBit_VBC010'  },
-    { id: 'SV-011',   name: 'Stacker Vertical',        type: 'Stacker',    motorCurrentKey: 'stackerVerticalMotorCurrent',   speedKey: 'stackerVerticalActualSpeed',   runBitKey: 'runBit_SV011',   vfdFaultKey: 'vfdFault_SV011',  stopBitKey: 'stopBit_SV011'   },
-    { id: 'SH-012',   name: 'Stacker Horizontal',      type: 'Stacker',    motorCurrentKey: 'stackerHorizontalMotorCurrent', speedKey: 'stackerHorizontalActualSpeed', runBitKey: 'runBit_SH012',   vfdFaultKey: 'vfdFault_SH012',  stopBitKey: 'stopBit_SH012'   },
-    { id: 'RCC-013',  name: 'Rack Chain Conveyor',     type: 'Conveyor',   motorCurrentKey: 'rackChainMotorCurrent',         speedKey: 'rackChainMotorActualSpeed',    runBitKey: 'runBit_RCC013',  vfdFaultKey: 'vfdFault_RCC013', stopBitKey: 'stopBit_RCC013'  },
+    { id: 'BH-001',   area: 'wet', name: 'Board Hopper',           type: 'Vibrator',   motorCurrentKey: 'mainVibratorMotorCurrent',      speedKey: 'mainVibratorActualSpeed',      runBitKey: 'runBit_BH001',   vfdFaultKey: 'vfdFault_BH001',  stopBitKey: 'stopBit_BH001'   },
+    { id: 'BFC-002',  area: 'wet', name: 'Board Feeder Conveyor',   type: 'Conveyor',   motorCurrentKey: 'boardFeederMotorCurrent',       speedKey: 'boardFeederActualSpeed',       runBitKey: 'runBit_BFC002',  vfdFaultKey: 'vfdFault_BFC002', stopBitKey: 'stopBit_BFC002'  },
+    { id: 'BMH-003',  area: 'wet', name: 'Base Mix Hopper',         type: 'Hopper',     motorCurrentKey: null,                            speedKey: null,                           runBitKey: 'runBit_BMH003',  vfdFaultKey: null,              stopBitKey: null              },
+    { id: 'BMFB-004', area: 'wet', name: 'Base Mix Filler Box',     type: 'Filler Box', motorCurrentKey: null,                            speedKey: null,                           runBitKey: 'runBit_BMFB004', vfdFaultKey: null,              stopBitKey: 'stopBit_BMFB004' },
+    { id: 'M-005',    area: 'wet', name: 'Mould',                   type: 'Mould',      motorCurrentKey: null,                            speedKey: null,                           runBitKey: 'runBit_M005',    vfdFaultKey: null,              stopBitKey: 'stopBit_M005'    },
+    { id: 'TH-006',   area: 'wet', name: 'Tamper Head',             type: 'Vibrator',   motorCurrentKey: 'tamperHeadVibratorCurrent',     speedKey: 'tamperHeadVibratorActualSpeed',runBitKey: 'runBit_TH006',   vfdFaultKey: 'vfdFault_TH006',  stopBitKey: 'stopBit_TH006'   },
+    { id: 'FMH-007',  area: 'wet', name: 'Face Mix Hopper',         type: 'Hopper',     motorCurrentKey: null,                            speedKey: null,                           runBitKey: 'runBit_FMH007',  vfdFaultKey: null,              stopBitKey: null              },
+    { id: 'FMFB-008', area: 'wet', name: 'Face Mix Filler Box',     type: 'Filler Box', motorCurrentKey: null,                            speedKey: null,                           runBitKey: 'runBit_FMFB008', vfdFaultKey: null,              stopBitKey: 'stopBit_FMFB008' },
+    { id: 'FMTL-009', area: 'wet', name: 'Face Mix Table Lifter',   type: 'Lifter',     motorCurrentKey: null,                            speedKey: null,                           runBitKey: 'runBit_FMTL009', vfdFaultKey: null,              stopBitKey: 'stopBit_FMTL009' },
+    { id: 'VBC-010',  area: 'wet', name: 'V-Belt Conveyor',         type: 'Conveyor',   motorCurrentKey: 'vBeltMotorCurrent',             speedKey: 'vBeltActualSpeed',             runBitKey: 'runBit_VBC010',  vfdFaultKey: 'vfdFault_VBC010', stopBitKey: 'stopBit_VBC010'  },
+    { id: 'SV-011',   area: 'wet', name: 'Stacker Vertical',        type: 'Stacker',    motorCurrentKey: 'stackerVerticalMotorCurrent',   speedKey: 'stackerVerticalActualSpeed',   runBitKey: 'runBit_SV011',   vfdFaultKey: 'vfdFault_SV011',  stopBitKey: 'stopBit_SV011'   },
+    { id: 'SH-012',   area: 'wet', name: 'Stacker Horizontal',      type: 'Stacker',    motorCurrentKey: 'stackerHorizontalMotorCurrent', speedKey: 'stackerHorizontalActualSpeed', runBitKey: 'runBit_SH012',   vfdFaultKey: 'vfdFault_SH012',  stopBitKey: 'stopBit_SH012'   },
+    { id: 'RCC-013',  area: 'wet', name: 'Rack Chain Conveyor',     type: 'Conveyor',   motorCurrentKey: 'rackChainMotorCurrent',         speedKey: 'rackChainMotorActualSpeed',    runBitKey: 'runBit_RCC013',  vfdFaultKey: 'vfdFault_RCC013', stopBitKey: 'stopBit_RCC013'  },
   ],
 };

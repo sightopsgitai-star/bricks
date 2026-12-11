@@ -161,7 +161,7 @@ async function buildDailyReportMessage(dbManager, getStateFn) {
   const companyId = state.companyId || process.env.COMPANY_ID || 'bricks-001';
   const ist = getIstNow();
 
-  const [clientInfo, todayStats, globalTotal, lastRecipe, lastEnergy, energyHist, hourly] = await Promise.all([
+  const [clientInfo, todayStats, globalTotal, lastRecipe, lastEnergy, energyHist, hourly, dryToday] = await Promise.all([
     dbManager.getClient(companyId).catch(() => null),
     dbManager.getTodayStats(companyId).catch(() => null),
     dbManager.getGlobalTotalCycles(companyId).catch(() => 0),
@@ -169,6 +169,7 @@ async function buildDailyReportMessage(dbManager, getStateFn) {
     dbManager.getLastKnownEnergy(companyId).catch(() => null),
     dbManager.getEnergyHistory(companyId).catch(() => ({ today: [], yesterday: [] })),
     dbManager.getTodayHourlyBreakdown(companyId).catch(() => ({})),
+    typeof dbManager.getDryAreaToday === 'function' ? dbManager.getDryAreaToday(companyId).catch(() => null) : Promise.resolve(null),
   ]);
 
   const clientName = clientInfo?.name || 'SLV';
@@ -214,7 +215,7 @@ async function buildDailyReportMessage(dbManager, getStateFn) {
     `*${clientName}${clientLoc} — Daily Production Report*`,
     `Date: ${ist.displayDate} (${ist.displayTime})`,
     ``,
-    `*Production Summary:*`,
+    `*Wet Area Summary (13 Machines):*`,
     `- Today's Blocks: ${formatNum(todayBlocks)} / ${formatNum(targetCount)} (${targetPct}%)`,
     `- Today's Cycles: ${formatNum(todayCycles)}`,
     `- System Total Cycles: ${formatNum(totalCycles)}`,
@@ -225,6 +226,14 @@ async function buildDailyReportMessage(dbManager, getStateFn) {
   if (peakHourStr) {
     lines.push(`- Peak Hour: ${peakHourStr}`);
   }
+
+  lines.push(``);
+  lines.push(`*Dry Area Summary (Grabber & Packaging):*`);
+  lines.push(`- Pallets Picked Up: ${formatNum(dryToday?.palletsPicked || 0)}`);
+  lines.push(`- Grabber Picking Blocks: ${formatNum(dryToday?.totalPickingBlocks || 0)}`);
+  lines.push(`- Packaging Block Count: ${formatNum(dryToday?.totalPackagingBlocks || 0)}`);
+  lines.push(`- Packaging Count: ${formatNum(dryToday?.totalPackagingCount || 0)} packs`);
+  lines.push(`- Blocks / Grabber Pick: ${formatNum(dryToday?.blocksPerGrabber || 0)}`);
 
   lines.push(``);
   lines.push(`*Energy Summary:*`);

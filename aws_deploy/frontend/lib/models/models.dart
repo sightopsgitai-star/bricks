@@ -10,6 +10,9 @@ class Company {
   /// True if the server received machine telemetry within the last 15 minutes.
   final bool isOnline;
 
+  /// Status of OPC-UA Node ns=4;i=723 (NETWORK COMMUNICATION OK).
+  final bool networkCommunicationOk;
+
   /// Date of the most recent production_history record for this client.
   final DateTime? lastSeenDate;
 
@@ -23,6 +26,7 @@ class Company {
     required this.location,
     required this.totalMachines,
     this.isOnline = false,
+    this.networkCommunicationOk = true,
     this.lastSeenDate,
     this.latestDowntimeReason,
     this.latestDowntimeDescription,
@@ -626,5 +630,140 @@ class SupportTicket {
     if (acknowledgedAt == null) return null;
     final end = resolvedAt ?? DateTime.now();
     return end.difference(acknowledgedAt!);
+  }
+}
+
+/// Live & DB-persisted telemetry for the Dry Area (Grabber / Cuber / Pallet / Packaging Line).
+class DryAreaData {
+  final int blocksPerGrabber;      // ns=4;i=791
+  final int palletsPicked;         // ns=4;i=805
+  final int totalPackagingBlocks;  // ns=4;i=794
+  final int totalPackagingCount;   // ns=4;i=793
+  final int totalPickingBlocks;    // ns=4;i=792
+  final int grabberPicks;
+  final int blocksPerPack;
+  final double blocksPerPallet;
+  final int pendingBlocks;
+  final bool isActive;
+  final bool persistedInDb;
+  final String? date;
+  final DateTime? lastUpdated;
+
+  const DryAreaData({
+    this.blocksPerGrabber = 0,
+    this.palletsPicked = 0,
+    this.totalPackagingBlocks = 0,
+    this.totalPackagingCount = 0,
+    this.totalPickingBlocks = 0,
+    this.grabberPicks = 0,
+    this.blocksPerPack = 0,
+    this.blocksPerPallet = 0.0,
+    this.pendingBlocks = 0,
+    this.isActive = false,
+    this.persistedInDb = false,
+    this.date,
+    this.lastUpdated,
+  });
+
+  factory DryAreaData.fromJson(Map<String, dynamic> j) {
+    final bpg = (j['blocksPerGrabber'] as num? ?? 0).toInt();
+    final pp = (j['palletsPicked'] as num? ?? 0).toInt();
+    final tpb = (j['totalPackagingBlocks'] as num? ?? 0).toInt();
+    final tpc = (j['totalPackagingCount'] as num? ?? 0).toInt();
+    final tpk = (j['totalPickingBlocks'] as num? ?? 0).toInt();
+    return DryAreaData(
+      blocksPerGrabber: bpg,
+      palletsPicked: pp,
+      totalPackagingBlocks: tpb,
+      totalPackagingCount: tpc,
+      totalPickingBlocks: tpk,
+      grabberPicks: (j['grabberPicks'] as num?)?.toInt() ?? (bpg > 0 ? (tpk / bpg).round() : 0),
+      blocksPerPack: (j['blocksPerPack'] as num?)?.toInt() ?? (tpc > 0 ? (tpb / tpc).round() : 0),
+      blocksPerPallet: (j['blocksPerPallet'] as num?)?.toDouble() ?? (pp > 0 ? tpk / pp : 0.0),
+      pendingBlocks: (j['pendingBlocks'] as num?)?.toInt() ?? (tpb > tpk ? tpb - tpk : 0),
+      isActive: j['isActive'] as bool? ?? false,
+      persistedInDb: j['persistedInDb'] as bool? ?? false,
+      date: j['date']?.toString(),
+      lastUpdated: j['lastUpdated'] != null ? DateTime.tryParse(j['lastUpdated'].toString()) : null,
+    );
+  }
+}
+
+/// Daily Dry Area production record persisted in dry_area_history.
+class DryAreaDailyRecord {
+  final DateTime date;
+  final int blocksPerGrabber;
+  final int palletsPicked;
+  final int totalPackagingBlocks;
+  final int totalPackagingCount;
+  final int totalPickingBlocks;
+  final int grabberPicks;
+  final Map<String, dynamic> hourlyBreakdown;
+
+  const DryAreaDailyRecord({
+    required this.date,
+    required this.blocksPerGrabber,
+    required this.palletsPicked,
+    required this.totalPackagingBlocks,
+    required this.totalPackagingCount,
+    required this.totalPickingBlocks,
+    required this.grabberPicks,
+    required this.hourlyBreakdown,
+  });
+
+  int get blocksPerPack => totalPackagingCount > 0 ? (totalPackagingBlocks / totalPackagingCount).round() : 0;
+  double get blocksPerPallet => palletsPicked > 0 ? totalPickingBlocks / palletsPicked : 0.0;
+}
+
+/// Aggregated Dry Area report data for a selected date range.
+class DryAreaReportData {
+  final String companyId;
+  final String companyName;
+  final DateTime startDate;
+  final DateTime endDate;
+  final List<DryAreaDailyRecord> dailyRecords;
+  final int totalPalletsPicked;
+  final int totalPackagingBlocks;
+  final int totalPackagingCount;
+  final int totalPickingBlocks;
+  final int avgBlocksPerGrabber;
+
+  const DryAreaReportData({
+    required this.companyId,
+    required this.companyName,
+    required this.startDate,
+    required this.endDate,
+    required this.dailyRecords,
+    required this.totalPalletsPicked,
+    required this.totalPackagingBlocks,
+    required this.totalPackagingCount,
+    required this.totalPickingBlocks,
+    required this.avgBlocksPerGrabber,
+  });
+
+  DryAreaReportData copyWith({
+    String? companyId,
+    String? companyName,
+    DateTime? startDate,
+    DateTime? endDate,
+    List<DryAreaDailyRecord>? dailyRecords,
+    int? totalPalletsPicked,
+    int? totalPackagingBlocks,
+    int? totalPackagingCount,
+    int? totalPickingBlocks,
+    int? avgBlocksPerGrabber,
+  }) {
+    return DryAreaReportData(
+      companyId: companyId ?? this.companyId,
+      companyName: companyName ?? this.companyName,
+      startDate: startDate ?? this.startDate,
+      endDate: endDate ?? this.endDate,
+      dailyRecords: dailyRecords ?? this.dailyRecords,
+      totalPalletsPicked: totalPalletsPicked ?? this.totalPalletsPicked,
+      totalPackagingBlocks: totalPackagingBlocks ?? this.totalPackagingBlocks,
+      totalPackagingCount: totalPackagingCount ?? this.totalPackagingCount,
+      totalPickingBlocks: totalPickingBlocks ?? this.totalPickingBlocks,
+      avgBlocksPerGrabber: avgBlocksPerGrabber ?? this.avgBlocksPerGrabber,
+    );
   }
 }

@@ -332,11 +332,37 @@ function buildPayload() {
   const running = machines.filter(m => m.status === 'running').length;
   const stopped = machines.filter(m => m.status === 'stopped').length;
 
+  // ── Dry Area (Grabber / Cuber / Pallet / Packaging Line) ──────────────
+  const dryBlocksPerGrabber     = safeInt(liveValues['dryBlocksPerGrabber']);
+  const dryPalletsPicked        = safeInt(liveValues['dryPalletsPicked']);
+  const dryTotalPackagingBlocks = safeInt(liveValues['dryTotalPackagingBlocks']);
+  const dryTotalPackagingCount  = safeInt(liveValues['dryTotalPackagingCount']);
+  const dryTotalPickingBlocks   = safeInt(liveValues['dryTotalPickingBlocks']);
+  const dryGrabberPicks         = dryBlocksPerGrabber > 0 ? Math.round(dryTotalPickingBlocks / dryBlocksPerGrabber) : 0;
+  const dryBlocksPerPack        = dryTotalPackagingCount > 0 ? Math.round(dryTotalPackagingBlocks / dryTotalPackagingCount) : 0;
+  const dryBlocksPerPallet      = dryPalletsPicked > 0 ? parseFloat((dryTotalPickingBlocks / dryPalletsPicked).toFixed(1)) : 0;
+  const dryPendingBlocks        = Math.max(0, dryTotalPackagingBlocks - dryTotalPickingBlocks);
+  const dryArea = {
+    area: 'dry',
+    blocksPerGrabber: dryBlocksPerGrabber,
+    palletsPicked: dryPalletsPicked,
+    totalPackagingBlocks: dryTotalPackagingBlocks,
+    totalPackagingCount: dryTotalPackagingCount,
+    totalPickingBlocks: dryTotalPickingBlocks,
+    grabberPicks: dryGrabberPicks,
+    blocksPerPack: dryBlocksPerPack,
+    blocksPerPallet: dryBlocksPerPallet,
+    pendingBlocks: dryPendingBlocks,
+    isActive: plcConnected && (dryTotalPickingBlocks > 0 || dryTotalPackagingBlocks > 0 || dryPalletsPicked > 0),
+    lastUpdated: lastPollAt || new Date().toISOString(),
+  };
+
   return {
     success: true,
     plcConnected,
     lastPollAt,
     energyData,
+    dryArea,
     stats: {
       companyId:            COMPANY_ID,
       totalCycles:          totalCycle,
@@ -526,6 +552,9 @@ async function pollOnce() {
       await Promise.all([
         dbManager.updateMachineStats(payload.machines, COMPANY_ID).catch(e =>
           console.error('[DB] updateMachineStats error:', e.message)
+        ),
+        dbManager.updateDryAreaToday(payload.dryArea, COMPANY_ID).catch(e =>
+          console.error('[DB] updateDryAreaToday error:', e.message)
         ),
         dbManager.logHourlyEnergy(
           COMPANY_ID,
@@ -785,12 +814,14 @@ app.get('/api/data', optionalAuth, async (req, res) => {
   payload.stats.machinesRunning = payload.machines.filter(m => m.status === 'running').length;
   payload.stats.machinesStopped = payload.machines.filter(m => m.status === 'stopped').length;
 
-  // ── DB-FIRST DISPLAY: Always read persisted production metrics from PostgreSQL ──
+  // ── DB-FIRST DISPLAY: Always read persisted Wet & Dry production metrics from PostgreSQL ──
   try {
-    const [stored, globalTotal, todayHourly] = await Promise.all([
+    const [stored, globalTotal, todayHourly, dryToday, dryLatest] = await Promise.all([
       dbManager.getTodayStats(companyId),
       dbManager.getGlobalTotalCycles(companyId),
       dbManager.getTodayHourlyBreakdown(companyId),
+      dbManager.getDryAreaToday(companyId),
+      dbManager.getDryAreaLatest(companyId),
     ]);
 
     if (stored) {
@@ -809,6 +840,31 @@ app.get('/api/data', optionalAuth, async (req, res) => {
     }
 
     payload.stats.hourlyBreakdown = todayHourly || {};
+
+    const drySource = dryToday || (!plcConnected ? dryLatest : null);
+    if (drySource) {
+      const bpg = drySource.blocksPerGrabber || 0;
+      const pp  = drySource.palletsPicked || 0;
+      const tpb = drySource.totalPackagingBlocks || 0;
+      const tpc = drySource.totalPackagingCount || 0;
+      const tpk = drySource.totalPickingBlocks || 0;
+      payload.dryArea = {
+        area: 'dry',
+        date: drySource.date,
+        blocksPerGrabber: bpg,
+        palletsPicked: pp,
+        totalPackagingBlocks: tpb,
+        totalPackagingCount: tpc,
+        totalPickingBlocks: tpk,
+        grabberPicks: bpg > 0 ? Math.round(tpk / bpg) : 0,
+        blocksPerPack: tpc > 0 ? Math.round(tpb / tpc) : 0,
+        blocksPerPallet: pp > 0 ? parseFloat((tpk / pp).toFixed(1)) : 0,
+        pendingBlocks: Math.max(0, tpb - tpk),
+        isActive: plcConnected && (tpk > 0 || tpb > 0 || pp > 0),
+        persistedInDb: true,
+        lastUpdated: drySource.updatedAt || lastDbWriteAt || new Date().toISOString(),
+      };
+    }
   } catch (err) {
     console.error('[API] Error reading persisted DB stats:', err.message);
   }
@@ -929,7 +985,7 @@ app.get('/api/config', optionalAuth, async (req, res) => {
 });
 
 
-/** GET /api/reports — Historical production from DB. */
+/** GET /api/reports — Historical Wet Area production from DB. */
 app.get('/api/reports', requireAuth, async (req, res) => {
   const clientId = req.user.role === 'admin' ? (req.query.company || null) : req.user.clientId;
   try {
@@ -937,7 +993,21 @@ app.get('/api/reports', requireAuth, async (req, res) => {
       dbManager.getReportData(clientId),
       dbManager.getReportSummary(clientId),
     ]);
-    res.json({ success: true, data: records, summary });
+    res.json({ success: true, area: 'wet', data: records, summary });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/** GET /api/reports/dry-area — Historical Dry Area (Grabber/Packaging) reports from DB. */
+app.get('/api/reports/dry-area', requireAuth, async (req, res) => {
+  const clientId = req.user.role === 'admin' ? (req.query.company || null) : req.user.clientId;
+  try {
+    const [records, summary] = await Promise.all([
+      dbManager.getDryAreaReportData(clientId),
+      dbManager.getDryAreaReportSummary(clientId),
+    ]);
+    res.json({ success: true, area: 'dry', data: records, summary });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

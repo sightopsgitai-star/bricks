@@ -7,6 +7,7 @@ import '../widgets/widgets.dart';
 import '../widgets/responsive.dart';
 import '../widgets/animated_web_background.dart';
 import 'home_screen.dart';
+import 'dry_area_screen.dart';
 import 'energy_screen.dart';
 import 'reports_screen.dart';
 import 'profile_screen.dart';
@@ -35,6 +36,7 @@ class _MainScreenState extends State<MainScreen>
   // Screens are preserved using IndexedStack
   final List<Widget> _screens = const [
     HomeScreen(),
+    DryAreaScreen(),
     EnergyScreen(),
     ReportsScreen(),
     TicketsScreen(),
@@ -191,9 +193,14 @@ class _MainScreenState extends State<MainScreen>
       extended: Responsive.isDesktop(context),
       destinations: [
         const NavigationRailDestination(
-          icon: Icon(Icons.dashboard_outlined),
-          selectedIcon: Icon(Icons.dashboard),
-          label: Text('Home'),
+          icon: Icon(Icons.water_drop_outlined),
+          selectedIcon: Icon(Icons.water_drop),
+          label: Text('Wet Area'),
+        ),
+        const NavigationRailDestination(
+          icon: Icon(Icons.inventory_2_outlined),
+          selectedIcon: Icon(Icons.inventory_2),
+          label: Text('Dry Area'),
         ),
         const NavigationRailDestination(
           icon: Icon(Icons.bolt_outlined),
@@ -231,7 +238,8 @@ class _MainScreenState extends State<MainScreen>
       selectedIndex: _currentIndex,
       onDestinationSelected: (index) => setState(() => _currentIndex = index),
       destinations: [
-        const NavigationDestination(icon: Icon(Icons.dashboard_outlined), selectedIcon: Icon(Icons.dashboard), label: 'Home'),
+        const NavigationDestination(icon: Icon(Icons.water_drop_outlined), selectedIcon: Icon(Icons.water_drop), label: 'Wet Area'),
+        const NavigationDestination(icon: Icon(Icons.inventory_2_outlined), selectedIcon: Icon(Icons.inventory_2), label: 'Dry Area'),
         const NavigationDestination(icon: Icon(Icons.bolt_outlined), selectedIcon: Icon(Icons.bolt), label: 'Energy'),
         const NavigationDestination(icon: Icon(Icons.analytics_outlined), selectedIcon: Icon(Icons.analytics), label: 'Reports'),
         NavigationDestination(
