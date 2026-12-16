@@ -633,6 +633,70 @@ class SupportTicket {
   }
 }
 
+/// Single point on the ns=4;i=723 communication pulse X-Y graph.
+class CommPulsePoint {
+  final int timestampMs;
+  final int value; // 0 or 1
+
+  const CommPulsePoint({required this.timestampMs, required this.value});
+
+  factory CommPulsePoint.fromJson(Map<String, dynamic> j) {
+    return CommPulsePoint(
+      timestampMs: (j['t'] as num? ?? 0).toInt(),
+      value: (j['v'] as num? ?? 0).toInt(),
+    );
+  }
+}
+
+/// Real-time 2s ON / 60s OFF heartbeat pulse state & X-Y history for ns=4;i=723.
+class CommPulseData {
+  final String nodeId;
+  final bool bitValue;
+  final bool autoPulse;
+  final int onDurationSec;
+  final int offDurationSec;
+  final DateTime? lastPulseOnAt;
+  final DateTime? lastPulseOffAt;
+  final int? nextPulseInSec;
+  final bool lastWriteOk;
+  final bool plcConnected;
+  final List<CommPulsePoint> history;
+
+  const CommPulseData({
+    this.nodeId = 'ns=4;i=723',
+    this.bitValue = false,
+    this.autoPulse = true,
+    this.onDurationSec = 2,
+    this.offDurationSec = 60,
+    this.lastPulseOnAt,
+    this.lastPulseOffAt,
+    this.nextPulseInSec,
+    this.lastWriteOk = false,
+    this.plcConnected = false,
+    this.history = const [],
+  });
+
+  factory CommPulseData.fromJson(Map<String, dynamic> j) {
+    final rawHist = j['history'] as List<dynamic>? ?? const [];
+    return CommPulseData(
+      nodeId: j['nodeId']?.toString() ?? 'ns=4;i=723',
+      bitValue: j['bitValue'] == true || j['bitValue'] == 1,
+      autoPulse: j['autoPulse'] as bool? ?? true,
+      onDurationSec: (j['onDurationSec'] as num? ?? 2).toInt(),
+      offDurationSec: (j['offDurationSec'] as num? ?? 60).toInt(),
+      lastPulseOnAt: j['lastPulseOnAt'] != null ? DateTime.tryParse(j['lastPulseOnAt'].toString()) : null,
+      lastPulseOffAt: j['lastPulseOffAt'] != null ? DateTime.tryParse(j['lastPulseOffAt'].toString()) : null,
+      nextPulseInSec: (j['nextPulseInSec'] as num?)?.toInt(),
+      lastWriteOk: j['lastWriteOk'] as bool? ?? false,
+      plcConnected: j['plcConnected'] as bool? ?? false,
+      history: rawHist
+          .whereType<Map<String, dynamic>>()
+          .map((p) => CommPulsePoint.fromJson(p))
+          .toList(),
+    );
+  }
+}
+
 /// Live & DB-persisted telemetry for the Dry Area (Grabber / Cuber / Pallet / Packaging Line).
 class DryAreaData {
   final int blocksPerGrabber;      // ns=4;i=791

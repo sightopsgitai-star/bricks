@@ -4,6 +4,7 @@ import 'package:intl/intl.dart';
 import '../models/models.dart';
 import '../providers/providers.dart';
 import '../widgets/widgets.dart';
+import '../widgets/comm_pulse_graph.dart';
 import '../widgets/responsive.dart';
 import '../services/opc_bridge_service.dart';
 
@@ -85,6 +86,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   const SizedBox(height: 20),
                   // Daily Production Chart
                   _buildDailyProductionChart(companyProvider),
+                  const SizedBox(height: 20),
+
+                  // Live Network Communication Pulse (ns=4;i=723: 2s ON / 60s OFF) X-Y Graph
+                  CommPulseGraphCard(pulse: companyProvider.commPulse),
                   const SizedBox(height: 20),
 
                   // PLC Telemetry Summary

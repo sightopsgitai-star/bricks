@@ -81,6 +81,7 @@ class CompanyProvider extends ChangeNotifier {
   List<Machine> _machines = [];
   ProductionStats? _stats;
   DryAreaData _dryArea = const DryAreaData();
+  CommPulseData _commPulse = const CommPulseData();
   List<Alert> _alerts = [];
   ProfileData? _profileData;
   ReportData? _reportData;
@@ -99,6 +100,7 @@ class CompanyProvider extends ChangeNotifier {
   List<Machine> get machines => _machines;
   ProductionStats? get stats => _stats;
   DryAreaData get dryArea => _dryArea;
+  CommPulseData get commPulse => _commPulse;
   List<Alert> get alerts => _alerts;
   List<Alert> get unreadAlerts => _alerts.where((a) => !a.isRead).toList();
   ProfileData? get profileData => _profileData;
@@ -169,10 +171,11 @@ class CompanyProvider extends ChangeNotifier {
     if (_selectedCompany == null) return;
     try {
       final result = await _bridgeService.fetchDashboardData(_selectedCompany!.id);
-      _machines         = result['machines'] as List<Machine>? ?? _machines;
-      _stats            = result['stats']    as ProductionStats? ?? _stats;
-      _dryArea          = result['dryArea']  as DryAreaData? ?? _dryArea;
-      _alerts           = result['alerts']   as List<Alert>? ?? [];
+      _machines         = result['machines']  as List<Machine>? ?? _machines;
+      _stats            = result['stats']     as ProductionStats? ?? _stats;
+      _dryArea          = result['dryArea']   as DryAreaData? ?? _dryArea;
+      _commPulse        = result['commPulse'] as CommPulseData? ?? _commPulse;
+      _alerts           = result['alerts']    as List<Alert>? ?? [];
       _isPlcConnected   = result['plcConnected'] as bool? ?? false;
       _lastUpdated      = result['lastUpdated'] as DateTime?;
       _bridgeError      = null;

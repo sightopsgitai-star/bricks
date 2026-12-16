@@ -486,35 +486,114 @@ async function resetOpcConnection() {
 }
 
 let prevNetworkCommState = null;
-let netCommAutoPulse = true;
-let lastNetCommPulseAt = new Date().toISOString();
+let netCommAutoPulse     = true;
+let lastNetCommPulseAt   = new Date().toISOString();
+let lastPulseOnAt        = null;
+let lastPulseOffAt       = null;
+let nextPulseAtMs        = Date.now();
+let lastPulseWriteOk     = false;
+let pulseOffTimer        = null;
+let pulseCycleTimer      = null;
 
-// ─── Pulse Loop for Network Communication Node ns=4;i=723 (TRUE for 2s, FALSE for 60s) ───
-async function triggerNetCommPulse() {
-  if (!netCommAutoPulse) return;
-  
-  // 1. Set TRUE (ON) for 2 seconds
-  liveValues['networkCommunicationOk'] = true;
-  lastNetCommPulseAt = new Date().toISOString();
-  console.log(`[PLC PULSE] Pulse ON (2s) — ns=4;i=723 = TRUE (1)`);
-  if (plcConnected && activeSession) {
-    await writeOpcNode('ns=4;i=723', true, 'Boolean').catch(() => {});
+const PULSE_ON_MS        = 2 * 1000;   // 2 seconds ON (TRUE / 1)
+const PULSE_OFF_MS       = 60 * 1000;  // 60 seconds OFF (FALSE / 0)
+const PULSE_WINDOW_MS    = 5 * 60 * 1000; // Keep last 5 minutes for X-Y graph
+const pulseHistory       = [];
+
+function recordPulsePoint(bitVal, ts = Date.now()) {
+  const v = bitVal === true || bitVal === 1 ? 1 : 0;
+  // Insert pre-edge point on state transitions so square wave edges are vertical
+  const prev = pulseHistory.length > 0 ? pulseHistory[pulseHistory.length - 1] : null;
+  if (prev && prev.v !== v && ts - prev.t > 50) {
+    pulseHistory.push({ t: ts - 1, v: prev.v });
   }
-
-  // 2. Wait 2s, then set FALSE (OFF) for 60 seconds (1 minute)
-  setTimeout(async () => {
-    if (!netCommAutoPulse) return;
-    liveValues['networkCommunicationOk'] = false;
-    lastNetCommPulseAt = new Date().toISOString();
-    console.log(`[PLC PULSE] Pulse OFF (60s) — ns=4;i=723 = FALSE (0)`);
-    if (plcConnected && activeSession) {
-      await writeOpcNode('ns=4;i=723', false, 'Boolean').catch(() => {});
-    }
-  }, 2 * 1000); // 2 Seconds ON Duration
+  pulseHistory.push({ t: ts, v });
+  const cutoff = ts - PULSE_WINDOW_MS;
+  while (pulseHistory.length > 0 && pulseHistory[0].t < cutoff) {
+    pulseHistory.shift();
+  }
+  if (pulseHistory.length > 420) {
+    pulseHistory.splice(0, pulseHistory.length - 420);
+  }
 }
 
-// Repeat every 62 seconds (2s ON + 60s OFF)
-setInterval(triggerNetCommPulse, 62 * 1000);
+function getCommPulseSnapshot() {
+  const rawVal = liveValues['networkCommunicationOk'];
+  const bitValue = rawVal === true || rawVal === 1;
+  const now = Date.now();
+  const nextPulseInSec = netCommAutoPulse
+    ? Math.max(0, Math.ceil((nextPulseAtMs - now) / 1000))
+    : null;
+  return {
+    nodeId: 'ns=4;i=723',
+    bitValue,
+    autoPulse: netCommAutoPulse,
+    onDurationSec: PULSE_ON_MS / 1000,
+    offDurationSec: PULSE_OFF_MS / 1000,
+    lastPulseOnAt,
+    lastPulseOffAt,
+    lastPulseAt: lastNetCommPulseAt,
+    nextPulseInSec,
+    lastWriteOk: lastPulseWriteOk,
+    plcConnected,
+    history: pulseHistory,
+  };
+}
+
+// ─── Pulse Loop for Network Communication Node ns=4;i=723 (2s ON / 60s OFF) ───
+async function triggerNetCommPulse() {
+  if (pulseOffTimer) { clearTimeout(pulseOffTimer); pulseOffTimer = null; }
+  if (pulseCycleTimer) { clearTimeout(pulseCycleTimer); pulseCycleTimer = null; }
+  if (!netCommAutoPulse) return;
+
+  // 1. Set TRUE (1) for exactly 2 seconds
+  const onTs = Date.now();
+  liveValues['networkCommunicationOk'] = true;
+  lastPulseOnAt = new Date(onTs).toISOString();
+  lastNetCommPulseAt = lastPulseOnAt;
+  recordPulsePoint(true, onTs);
+  console.log(`[PLC PULSE] Pulse ON (2s) — ns=4;i=723 = TRUE (1)`);
+
+  if (plcConnected && activeSession) {
+    const ok = await writeOpcNode('ns=4;i=723', true, 'Boolean').catch(() => false);
+    lastPulseWriteOk = Boolean(ok);
+  } else {
+    lastPulseWriteOk = false;
+  }
+
+  // 2. After 2s ON, set FALSE (0) for 60 seconds (1 minute)
+  pulseOffTimer = setTimeout(async () => {
+    pulseOffTimer = null;
+    if (!netCommAutoPulse) return;
+
+    const offTs = Date.now();
+    liveValues['networkCommunicationOk'] = false;
+    lastPulseOffAt = new Date(offTs).toISOString();
+    lastNetCommPulseAt = lastPulseOffAt;
+    nextPulseAtMs = offTs + PULSE_OFF_MS;
+    recordPulsePoint(false, offTs);
+    console.log(`[PLC PULSE] Pulse OFF (60s) — ns=4;i=723 = FALSE (0)`);
+
+    if (plcConnected && activeSession) {
+      const ok = await writeOpcNode('ns=4;i=723', false, 'Boolean').catch(() => false);
+      lastPulseWriteOk = Boolean(ok);
+    } else {
+      lastPulseWriteOk = false;
+    }
+
+    // 3. Schedule next 2s ON pulse after 60s OFF
+    if (netCommAutoPulse) {
+      pulseCycleTimer = setTimeout(triggerNetCommPulse, PULSE_OFF_MS);
+    }
+  }, PULSE_ON_MS);
+}
+
+// Continuous 1-second sampler so X-Y square-wave graph scrolls smoothly in real time
+setInterval(() => {
+  const rawVal = liveValues['networkCommunicationOk'];
+  recordPulsePoint(rawVal === true || rawVal === 1, Date.now());
+}, 1000);
+
 // Trigger initial pulse on boot
 triggerNetCommPulse();
 
@@ -931,6 +1010,7 @@ app.get('/api/data', optionalAuth, async (req, res) => {
     realPlcConnected: plcConnected,
     lastPollAt,
   };
+  payload.commPulse = getCommPulseSnapshot();
 
   try {
     const energyHist = await dbManager.getEnergyHistory(companyId);
@@ -1000,6 +1080,11 @@ app.get('/api/data', optionalAuth, async (req, res) => {
   if (!req.user) delete payload.stats.rawSensors;
 
   res.json(payload);
+});
+
+/** GET /api/pulse — Lightweight real-time ns=4;i=723 2s ON / 60s OFF pulse state & X-Y waveform history */
+app.get('/api/pulse', optionalAuth, (_req, res) => {
+  res.json({ success: true, commPulse: getCommPulseSnapshot() });
 });
 
 /** GET /api/config — Client configuration metadata */
@@ -1127,21 +1212,21 @@ app.get('/api/admin/clients', requireAuth, async (req, res) => {
   if (req.user.role !== 'admin') return res.sendStatus(403);
   try {
     const clients = await dbManager.getAllClients();
-    const rawVal = liveValues['networkCommunicationOk'];
-    const netCommOk = rawVal === true || rawVal === 1;
+    const pulse = getCommPulseSnapshot();
     const data = clients.map(c => ({
       ...c,
-      networkCommunicationOk: netCommOk,
-      rawNetworkCommBit: rawVal ?? false,
-      autoPulse: netCommAutoPulse,
-      lastPulseAt: lastNetCommPulseAt,
+      networkCommunicationOk: pulse.bitValue,
+      rawNetworkCommBit: pulse.bitValue,
+      autoPulse: pulse.autoPulse,
+      lastPulseAt: pulse.lastPulseAt,
     }));
     res.json({
       success: true,
-      networkCommunicationOk: netCommOk,
-      rawNetworkCommBit: rawVal ?? false,
-      autoPulse: netCommAutoPulse,
-      lastPulseAt: lastNetCommPulseAt,
+      networkCommunicationOk: pulse.bitValue,
+      rawNetworkCommBit: pulse.bitValue,
+      autoPulse: pulse.autoPulse,
+      lastPulseAt: pulse.lastPulseAt,
+      commPulse: pulse,
       data
     });
   }
@@ -1153,17 +1238,22 @@ app.post('/api/admin/network-comm', requireAuth, async (req, res) => {
   if (req.user.role !== 'admin') return res.sendStatus(403);
   const { enabled, autoPulse } = req.body;
   
+  const wasAutoPulse = netCommAutoPulse;
   if (typeof autoPulse === 'boolean') {
     netCommAutoPulse = autoPulse;
   } else if (typeof enabled === 'boolean') {
-    // If admin explicitly set enabled without specifying autoPulse, pause auto-pulse
-    // so the background timer does not immediately overwrite the admin's setting
-    netCommAutoPulse = false;
+    // Allow resumes 2s ON / 60s OFF heartbeat; Block holds FALSE (0)
+    netCommAutoPulse = enabled;
   }
 
-  if (typeof enabled === 'boolean') {
+  if (netCommAutoPulse && !wasAutoPulse) {
+    triggerNetCommPulse();
+  } else if (!netCommAutoPulse && typeof enabled === 'boolean') {
+    if (pulseOffTimer) { clearTimeout(pulseOffTimer); pulseOffTimer = null; }
+    if (pulseCycleTimer) { clearTimeout(pulseCycleTimer); pulseCycleTimer = null; }
     liveValues['networkCommunicationOk'] = enabled;
     lastNetCommPulseAt = new Date().toISOString();
+    recordPulsePoint(enabled, Date.now());
     await writeOpcNode('ns=4;i=723', enabled, 'Boolean');
   }
 
@@ -1254,11 +1344,21 @@ app.post('/api/admin/machine-control', requireAuth, async (req, res) => {
       }
       console.log(`[ADMIN] Master override: ${clientId}/ALL → ${enabled ? 'ENABLED' : 'DISABLED'}`);
 
-      // 2. Set master network comm bit ns=4;i=723 and pause pulse loop
-      liveValues['networkCommunicationOk'] = enabled;
-      netCommAutoPulse = false;
-      lastNetCommPulseAt = new Date().toISOString();
-      await writeOpcNode('ns=4;i=723', enabled, 'Boolean');
+      // 2. When ALLOWED, keep/resume 2s ON / 60s OFF heartbeat pulse; when BLOCKED, hold ns=4;i=723 = FALSE (0)
+      if (enabled) {
+        if (!netCommAutoPulse) {
+          netCommAutoPulse = true;
+          triggerNetCommPulse();
+        }
+      } else {
+        netCommAutoPulse = false;
+        if (pulseOffTimer) { clearTimeout(pulseOffTimer); pulseOffTimer = null; }
+        if (pulseCycleTimer) { clearTimeout(pulseCycleTimer); pulseCycleTimer = null; }
+        liveValues['networkCommunicationOk'] = false;
+        lastNetCommPulseAt = new Date().toISOString();
+        recordPulsePoint(false, Date.now());
+        await writeOpcNode('ns=4;i=723', false, 'Boolean');
+      }
 
       // 3. Physically write to PLC stop bits for all machines
       if (plcConnected && activeSession) {

@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/providers.dart';
 import '../models/models.dart';
 import '../services/opc_bridge_service.dart';
+import '../widgets/comm_pulse_graph.dart';
 import 'main_screen.dart';
 
 class AdminDashboardScreen extends StatefulWidget {
@@ -16,14 +18,38 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   List<Company> _clients = [];
   bool _isLoading = true;
   int _passwordResetCount = 0;
+  CommPulseData _commPulse = const CommPulseData();
+  Timer? _pulseTimer;
 
   @override
   void initState() {
     super.initState();
     _loadData();
+    _startPulsePolling();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       context.read<TicketProvider>().fetchTickets(silent: true);
     });
+  }
+
+  @override
+  void dispose() {
+    _pulseTimer?.cancel();
+    super.dispose();
+  }
+
+  void _startPulsePolling() {
+    _fetchPulseOnly();
+    _pulseTimer?.cancel();
+    _pulseTimer = Timer.periodic(const Duration(seconds: 1), (_) => _fetchPulseOnly());
+  }
+
+  Future<void> _fetchPulseOnly() async {
+    try {
+      final pulse = await OpcBridgeService().fetchCommPulse();
+      if (mounted) {
+        setState(() => _commPulse = pulse);
+      }
+    } catch (_) {}
   }
 
   Future<void> _loadData() async {
@@ -113,6 +139,15 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                           child: _buildOverview(theme, ticketProvider),
                         ),
                       ),
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 12.0),
+                          child: CommPulseGraphCard(
+                            pulse: _commPulse,
+                            darkSurface: true,
+                          ),
+                        ),
+                      ),
                       const SliverToBoxAdapter(
                         child: Padding(
                           padding: EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
@@ -173,7 +208,6 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   }
 
   Widget _buildOverview(ThemeData theme, TicketProvider ticketProvider) {
-    final commOk = _clients.isNotEmpty && _clients.every((c) => c.networkCommunicationOk);
     final isDark = theme.brightness == Brightness.dark;
 
     return Row(
@@ -181,29 +215,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
         _StatItem(label: 'Total Clients', value: _clients.length.toString(), icon: Icons.business),
         const SizedBox(width: 12),
         _NetworkCommStatItem(
-          commOk: commOk,
+          pulse: _commPulse,
           isDark: isDark,
-          onToggle: (newValue) async {
-            try {
-              final bridge = OpcBridgeService();
-              final success = await bridge.toggleNetworkCommunication(enabled: newValue, autoPulse: false);
-              if (mounted && success) {
-                _loadData();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text('Network Communication (ns=4;i=723) bit set to: ${newValue ? "TRUE (1)" : "FALSE (0)"}'),
-                    backgroundColor: newValue ? Colors.green : Colors.red,
-                  ),
-                );
-              }
-            } catch (e) {
-              if (mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),
-                );
-              }
-            }
-          },
         ),
         const SizedBox(width: 12),
         _StatItem(
@@ -1099,8 +1112,8 @@ class _MachineControlDialogState extends State<_MachineControlDialog> {
     setState(() => _isLoading = true);
     try {
       final bridge = OpcBridgeService();
-      // 1. Set network communication bit ns=4;i=723 & disable auto-pulse
-      await bridge.toggleNetworkCommunication(enabled: allow, autoPulse: false);
+      // 1. When ALLOW, resume 2s ON / 60s OFF pulse; when BLOCK, hold ns=4;i=723 = FALSE (0)
+      await bridge.toggleNetworkCommunication(enabled: allow, autoPulse: allow);
 
       // 2. Set ALL machines override
       await bridge.setMachineOverride(widget.client.id, 'ALL', allow);
@@ -1501,19 +1514,18 @@ class _MachineControlDialogState extends State<_MachineControlDialog> {
 }
 
 class _NetworkCommStatItem extends StatelessWidget {
-  final bool commOk;
+  final CommPulseData pulse;
   final bool isDark;
-  final ValueChanged<bool> onToggle;
 
   const _NetworkCommStatItem({
-    required this.commOk,
+    required this.pulse,
     required this.isDark,
-    required this.onToggle,
   });
 
   @override
   Widget build(BuildContext context) {
-    final statusColor = commOk ? Colors.greenAccent : Colors.redAccent;
+    final isOn = pulse.bitValue;
+    final statusColor = isOn ? const Color(0xFF22C55E) : const Color(0xFFEF4444);
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -1521,7 +1533,7 @@ class _NetworkCommStatItem extends StatelessWidget {
         color: isDark ? const Color(0xFF1E293B) : Colors.white.withValues(alpha: 0.15),
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
-          color: statusColor.withValues(alpha: 0.4),
+          color: statusColor.withValues(alpha: 0.55),
           width: 1.5,
         ),
       ),
@@ -1531,14 +1543,10 @@ class _NetworkCommStatItem extends StatelessWidget {
         children: [
           Row(
             children: [
-              Icon(
-                commOk ? Icons.cell_tower : Icons.portable_wifi_off,
-                color: statusColor,
-                size: 18,
-              ),
+              BlinkingPulseLed(isOn: isOn, size: 14),
               const SizedBox(width: 8),
               Text(
-                'Net Comm (ns=4;i=723)',
+                'Comm Pulse (${pulse.nodeId})',
                 style: TextStyle(
                   fontSize: 12,
                   color: isDark ? Colors.white70 : Colors.white,
@@ -1556,51 +1564,45 @@ class _NetworkCommStatItem extends StatelessWidget {
                 child: const Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(Icons.bolt, size: 10, color: Colors.blueAccent),
+                    Icon(Icons.bolt, size: 10, color: Colors.lightBlueAccent),
                     SizedBox(width: 2),
                     Text(
                       '2s ON / 1m OFF',
-                      style: TextStyle(fontSize: 9, color: Colors.blueAccent, fontWeight: FontWeight.bold),
+                      style: TextStyle(fontSize: 9, color: Colors.lightBlueAccent, fontWeight: FontWeight.bold),
                     ),
                   ],
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 6),
           Row(
             children: [
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    commOk ? 'OK (TRUE)' : 'INTERRUPTED (FALSE)',
+                    isOn ? 'PULSE ON (TRUE • 1)' : 'PULSE OFF (FALSE • 0)',
                     style: TextStyle(
-                      fontSize: 14,
+                      fontSize: 13.5,
                       fontWeight: FontWeight.bold,
                       color: statusColor,
                     ),
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    'Bit Value: ${commOk ? "true (1)" : "false (0)"}',
+                    pulse.autoPulse
+                        ? (isOn ? 'Active 2s green pulse' : 'Next ON in ${pulse.nextPulseInSec ?? 0}s')
+                        : 'Auto-pulse paused',
                     style: TextStyle(
-                      fontSize: 10,
-                      color: isDark ? Colors.grey : Colors.white70,
+                      fontSize: 10.5,
+                      color: isDark ? Colors.grey[400] : Colors.white70,
                     ),
                   ),
                 ],
               ),
-              const SizedBox(width: 12),
-              Transform.scale(
-                scale: 0.8,
-                child: Switch(
-                  value: commOk,
-                  activeColor: Colors.greenAccent,
-                  inactiveThumbColor: Colors.redAccent,
-                  onChanged: onToggle,
-                ),
-              ),
+              const SizedBox(width: 14),
+              BlinkingPulseLed(isOn: isOn, size: 22),
             ],
           ),
         ],

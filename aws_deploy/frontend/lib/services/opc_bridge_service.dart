@@ -76,11 +76,14 @@ class OpcBridgeService {
       final alerts = _parseAlerts(json['alerts'] as List<dynamic>? ?? []);
       final dryAreaJson = json['dryArea'] as Map<String, dynamic>?;
       final dryArea = dryAreaJson != null ? DryAreaData.fromJson(dryAreaJson) : const DryAreaData();
+      final pulseJson = json['commPulse'] as Map<String, dynamic>?;
+      final commPulse = pulseJson != null ? CommPulseData.fromJson(pulseJson) : const CommPulseData();
 
       return {
         'machines': machines,
         'stats': stats,
         'dryArea': dryArea,
+        'commPulse': commPulse,
         'alerts': alerts,
         'plcConnected': json['plcConnected'] as bool? ?? false,
         'lastUpdated': DateTime.now(),
@@ -88,6 +91,22 @@ class OpcBridgeService {
     } else {
       throw Exception('Failed to fetch data: ${response.statusCode}');
     }
+  }
+
+  /// Fetches lightweight live communication pulse state & X-Y history (ns=4;i=723).
+  Future<CommPulseData> fetchCommPulse() async {
+    try {
+      final response = await _client.get(
+        Uri.parse(ApiConfig.pulseEndpoint),
+        headers: _headers,
+      ).timeout(const Duration(seconds: 5));
+      if (response.statusCode == 200) {
+        final body = jsonDecode(response.body) as Map<String, dynamic>;
+        final pulse = body['commPulse'] as Map<String, dynamic>?;
+        if (pulse != null) return CommPulseData.fromJson(pulse);
+      }
+    } catch (_) {}
+    return const CommPulseData();
   }
 
   Future<Map<String, dynamic>> fetchConfig({String? companyId}) async {

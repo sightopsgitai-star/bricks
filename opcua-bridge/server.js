@@ -477,6 +477,111 @@ async function resetOpcConnection() {
   }
 }
 
+let prevNetworkCommState = null;
+let netCommAutoPulse     = true;
+let lastNetCommPulseAt   = new Date().toISOString();
+let lastPulseOnAt        = null;
+let lastPulseOffAt       = null;
+let nextPulseAtMs        = Date.now();
+let lastPulseWriteOk     = false;
+let pulseOffTimer        = null;
+let pulseCycleTimer      = null;
+
+const PULSE_ON_MS        = 2 * 1000;
+const PULSE_OFF_MS       = 60 * 1000;
+const PULSE_WINDOW_MS    = 5 * 60 * 1000;
+const pulseHistory       = [];
+
+function recordPulsePoint(bitVal, ts = Date.now()) {
+  const v = bitVal === true || bitVal === 1 ? 1 : 0;
+  const prev = pulseHistory.length > 0 ? pulseHistory[pulseHistory.length - 1] : null;
+  if (prev && prev.v !== v && ts - prev.t > 50) {
+    pulseHistory.push({ t: ts - 1, v: prev.v });
+  }
+  pulseHistory.push({ t: ts, v });
+  const cutoff = ts - PULSE_WINDOW_MS;
+  while (pulseHistory.length > 0 && pulseHistory[0].t < cutoff) {
+    pulseHistory.shift();
+  }
+  if (pulseHistory.length > 420) {
+    pulseHistory.splice(0, pulseHistory.length - 420);
+  }
+}
+
+function getCommPulseSnapshot() {
+  const rawVal = liveValues['networkCommunicationOk'];
+  const bitValue = rawVal === true || rawVal === 1;
+  const now = Date.now();
+  const nextPulseInSec = netCommAutoPulse
+    ? Math.max(0, Math.ceil((nextPulseAtMs - now) / 1000))
+    : null;
+  return {
+    nodeId: 'ns=4;i=723',
+    bitValue,
+    autoPulse: netCommAutoPulse,
+    onDurationSec: PULSE_ON_MS / 1000,
+    offDurationSec: PULSE_OFF_MS / 1000,
+    lastPulseOnAt,
+    lastPulseOffAt,
+    lastPulseAt: lastNetCommPulseAt,
+    nextPulseInSec,
+    lastWriteOk: lastPulseWriteOk,
+    plcConnected,
+    history: pulseHistory,
+  };
+}
+
+async function triggerNetCommPulse() {
+  if (pulseOffTimer) { clearTimeout(pulseOffTimer); pulseOffTimer = null; }
+  if (pulseCycleTimer) { clearTimeout(pulseCycleTimer); pulseCycleTimer = null; }
+  if (!netCommAutoPulse) return;
+
+  const onTs = Date.now();
+  liveValues['networkCommunicationOk'] = true;
+  lastPulseOnAt = new Date(onTs).toISOString();
+  lastNetCommPulseAt = lastPulseOnAt;
+  recordPulsePoint(true, onTs);
+  console.log(`[PLC PULSE] Pulse ON (2s) — ns=4;i=723 = TRUE (1)`);
+
+  if (plcConnected && activeSession) {
+    const ok = await writeOpcNode('ns=4;i=723', true, 'Boolean').catch(() => false);
+    lastPulseWriteOk = Boolean(ok);
+  } else {
+    lastPulseWriteOk = false;
+  }
+
+  pulseOffTimer = setTimeout(async () => {
+    pulseOffTimer = null;
+    if (!netCommAutoPulse) return;
+
+    const offTs = Date.now();
+    liveValues['networkCommunicationOk'] = false;
+    lastPulseOffAt = new Date(offTs).toISOString();
+    lastNetCommPulseAt = lastPulseOffAt;
+    nextPulseAtMs = offTs + PULSE_OFF_MS;
+    recordPulsePoint(false, offTs);
+    console.log(`[PLC PULSE] Pulse OFF (60s) — ns=4;i=723 = FALSE (0)`);
+
+    if (plcConnected && activeSession) {
+      const ok = await writeOpcNode('ns=4;i=723', false, 'Boolean').catch(() => false);
+      lastPulseWriteOk = Boolean(ok);
+    } else {
+      lastPulseWriteOk = false;
+    }
+
+    if (netCommAutoPulse) {
+      pulseCycleTimer = setTimeout(triggerNetCommPulse, PULSE_OFF_MS);
+    }
+  }, PULSE_ON_MS);
+}
+
+setInterval(() => {
+  const rawVal = liveValues['networkCommunicationOk'];
+  recordPulsePoint(rawVal === true || rawVal === 1, Date.now());
+}, 1000);
+
+triggerNetCommPulse();
+
 async function pollOnce() {
   if (!activeSession) return;
 
@@ -877,6 +982,7 @@ app.get('/api/data', optionalAuth, async (req, res) => {
     realPlcConnected: plcConnected,
     lastPollAt,
   };
+  payload.commPulse = getCommPulseSnapshot();
 
   try {
     const energyHist = await dbManager.getEnergyHistory(companyId);
@@ -945,6 +1051,11 @@ app.get('/api/data', optionalAuth, async (req, res) => {
   if (!req.user) delete payload.stats.rawSensors;
 
   res.json(payload);
+});
+
+/** GET /api/pulse — Lightweight real-time ns=4;i=723 2s ON / 60s OFF pulse state & X-Y waveform history */
+app.get('/api/pulse', optionalAuth, (_req, res) => {
+  res.json({ success: true, commPulse: getCommPulseSnapshot() });
 });
 
 /** GET /api/config — Client configuration metadata */

@@ -27,6 +27,7 @@ class ApiConfig {
   static const Duration requestTimeout = Duration(seconds: 8);
 
   static String get dataEndpoint => '$bridgeBaseUrl/api/data';
+  static String get pulseEndpoint => '$bridgeBaseUrl/api/pulse';
   static String get statusEndpoint => '$bridgeBaseUrl/api/status';
   static String get alertsEndpoint => '$bridgeBaseUrl/api/alerts';
   static String get rawEndpoint => '$bridgeBaseUrl/api/raw';
