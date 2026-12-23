@@ -510,9 +510,9 @@ function recordPulsePoint(bitVal, ts = Date.now()) {
 
 function getCommPulseSnapshot() {
   const rawVal = liveValues['networkCommunicationOk'];
-  const bitValue = rawVal === true || rawVal === 1;
+  const bitValue = Boolean(plcConnected && (rawVal === true || rawVal === 1));
   const now = Date.now();
-  const nextPulseInSec = netCommAutoPulse
+  const nextPulseInSec = (netCommAutoPulse && plcConnected)
     ? Math.max(0, Math.ceil((nextPulseAtMs - now) / 1000))
     : null;
   return {
@@ -525,7 +525,7 @@ function getCommPulseSnapshot() {
     lastPulseOffAt,
     lastPulseAt: lastNetCommPulseAt,
     nextPulseInSec,
-    lastWriteOk: lastPulseWriteOk,
+    lastWriteOk: plcConnected && lastPulseWriteOk,
     plcConnected,
     history: pulseHistory,
   };
@@ -536,18 +536,28 @@ async function triggerNetCommPulse() {
   if (pulseCycleTimer) { clearTimeout(pulseCycleTimer); pulseCycleTimer = null; }
   if (!netCommAutoPulse) return;
 
-  const onTs = Date.now();
-  liveValues['networkCommunicationOk'] = true;
-  lastPulseOnAt = new Date(onTs).toISOString();
-  lastNetCommPulseAt = lastPulseOnAt;
-  recordPulsePoint(true, onTs);
-  console.log(`[PLC PULSE] Pulse ON (2s) — ns=4;i=723 = TRUE (1)`);
-
-  if (plcConnected && activeSession) {
-    const ok = await writeOpcNode('ns=4;i=723', true, 'Boolean').catch(() => false);
-    lastPulseWriteOk = Boolean(ok);
-  } else {
+  if (!plcConnected || !activeSession) {
+    liveValues['networkCommunicationOk'] = false;
     lastPulseWriteOk = false;
+    recordPulsePoint(false, Date.now());
+    pulseCycleTimer = setTimeout(triggerNetCommPulse, 5000);
+    return;
+  }
+
+  const okOn = await writeOpcNode('ns=4;i=723', true, 'Boolean').catch(() => false);
+  lastPulseWriteOk = Boolean(okOn);
+  const onTs = Date.now();
+  if (okOn) {
+    liveValues['networkCommunicationOk'] = true;
+    lastPulseOnAt = new Date(onTs).toISOString();
+    lastNetCommPulseAt = lastPulseOnAt;
+    recordPulsePoint(true, onTs);
+    console.log(`[PLC PULSE] Pulse ON (2s) — ns=4;i=723 = TRUE (1) [PLC CONFIRMED]`);
+  } else {
+    liveValues['networkCommunicationOk'] = false;
+    recordPulsePoint(false, onTs);
+    pulseCycleTimer = setTimeout(triggerNetCommPulse, 5000);
+    return;
   }
 
   pulseOffTimer = setTimeout(async () => {
@@ -563,8 +573,8 @@ async function triggerNetCommPulse() {
     console.log(`[PLC PULSE] Pulse OFF (60s) — ns=4;i=723 = FALSE (0)`);
 
     if (plcConnected && activeSession) {
-      const ok = await writeOpcNode('ns=4;i=723', false, 'Boolean').catch(() => false);
-      lastPulseWriteOk = Boolean(ok);
+      const okOff = await writeOpcNode('ns=4;i=723', false, 'Boolean').catch(() => false);
+      lastPulseWriteOk = Boolean(okOff);
     } else {
       lastPulseWriteOk = false;
     }
@@ -577,7 +587,8 @@ async function triggerNetCommPulse() {
 
 setInterval(() => {
   const rawVal = liveValues['networkCommunicationOk'];
-  recordPulsePoint(rawVal === true || rawVal === 1, Date.now());
+  const effectiveBit = plcConnected && (rawVal === true || rawVal === 1);
+  recordPulsePoint(effectiveBit, Date.now());
 }, 1000);
 
 triggerNetCommPulse();

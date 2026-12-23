@@ -145,23 +145,29 @@ class CommPulseGraphCard extends StatelessWidget {
                 runSpacing: 6,
                 children: [
                   _badge(
-                    label: isOn ? 'BIT = 1 (ON • 2s)' : 'BIT = 0 (OFF • 60s)',
+                    label: !pulse.plcConnected
+                        ? 'NO PLC LINK (0)'
+                        : (isOn ? 'BIT = 1 (ON • 2s)' : 'BIT = 0 (OFF • 60s)'),
                     color: statusColor,
                     filled: true,
                   ),
                   _badge(
-                    label: pulse.autoPulse
-                        ? (isOn
-                            ? 'PULSING NOW'
-                            : 'Next ON: ${pulse.nextPulseInSec ?? 0}s')
-                        : 'PULSE PAUSED',
-                    color: pulse.autoPulse ? const Color(0xFF38BDF8) : Colors.amber,
+                    label: !pulse.plcConnected
+                        ? 'WAITING FOR PLC'
+                        : (pulse.autoPulse
+                            ? (isOn
+                                ? 'PULSING NOW'
+                                : 'Next ON: ${pulse.nextPulseInSec ?? 0}s')
+                            : 'PULSE PAUSED'),
+                    color: !pulse.plcConnected
+                        ? Colors.redAccent
+                        : (pulse.autoPulse ? const Color(0xFF38BDF8) : Colors.amber),
                     filled: false,
                   ),
                   _badge(
                     label: pulse.plcConnected ? 'PLC SYNCED' : 'PLC OFFLINE',
-                    color: pulse.plcConnected ? const Color(0xFF10B981) : Colors.orange,
-                    filled: false,
+                    color: pulse.plcConnected ? const Color(0xFF10B981) : Colors.redAccent,
+                    filled: !pulse.plcConnected,
                   ),
                 ],
               ),
