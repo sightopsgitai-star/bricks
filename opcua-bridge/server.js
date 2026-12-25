@@ -1485,6 +1485,25 @@ app.post('/api/admin/send-daily-whatsapp', requireAuth, async (req, res) => {
   }
 });
 
+/** Admin — Test PLC Not Communicating WhatsApp Alert Immediately */
+app.post('/api/admin/test-whatsapp-offline', requireAuth, async (req, res) => {
+  if (req.user.role !== 'admin') return res.sendStatus(403);
+  try {
+    const body = req.body || {};
+    const overrideRecipients = (body.phone && body.apikey)
+      ? [{ phone: body.phone, apikey: body.apikey }]
+      : null;
+    const result = await whatsappService.sendPlcOfflineAlert(
+      dbManager,
+      () => ({ companyId: COMPANY_ID, plcConnected, lastPollAt, lastDbWriteAt }),
+      { force: true, offlineMinutes: body.offlineMinutes || 15, overrideRecipients }
+    );
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 /** Health check endpoint */
 app.get('/api/health', (_req, res) => {
   res.json({

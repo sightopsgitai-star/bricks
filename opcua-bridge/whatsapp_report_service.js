@@ -14,11 +14,17 @@ const https = require('https');
 
 const DEFAULT_REPORT_TIME_IST = '18:00';
 const DEFAULT_PHONES = ['919663204842'];
+const DEFAULT_OFFLINE_ALERT_MIN = 15;   // Alert client on WhatsApp after 15 min of PLC not communicating
+const DEFAULT_OFFLINE_COOLDOWN_MIN = 180; // Re-remind every 3 hours if still offline
 
 let schedulerTimer = null;
 let lastRunAt = null;
 let lastSendResult = null;
 let isSending = false;
+let plcOfflineSinceMs = null;
+let whatsappOutageAlertSent = false;
+let lastOfflineAlertAt = null;
+let lastOfflineAlertResult = null;
 
 /** Normalize a phone number to international digits without '+' (auto-prefix 91 for 10-digit Indian numbers). */
 function normalizePhone(raw) {
@@ -32,9 +38,13 @@ function getRecipients() {
   const recipients = [];
   const seen = new Set();
 
-  const listEnv = (process.env.WHATSAPP_RECIPIENTS || '').trim();
-  if (listEnv) {
-    for (const entry of listEnv.split(',')) {
+  const combinedLists = [
+    (process.env.WHATSAPP_RECIPIENTS || '').trim(),
+    (process.env.WHATSAPP_CLIENT_RECIPIENTS || '').trim(),
+  ].filter(Boolean).join(',');
+
+  if (combinedLists) {
+    for (const entry of combinedLists.split(',')) {
       const trimmed = entry.trim();
       if (!trimmed) continue;
       const sepIdx = trimmed.indexOf(':');
@@ -332,10 +342,197 @@ async function sendDailyReport(dbManager, getStateFn, { force = false, overrideR
 }
 
 /**
+ * Builds the "Machine / PLC Not Communicating" WhatsApp alert message for the client.
+ */
+async function buildPlcOfflineMessage(dbManager, getStateFn, offlineMinutes = 0) {
+  const state = typeof getStateFn === 'function' ? getStateFn() : {};
+  const companyId = state.companyId || process.env.COMPANY_ID || 'bricks-001';
+  const ist = getIstNow();
+
+  const [clientInfo, globalTotal, missingCheck] = await Promise.all([
+    dbManager.getClient(companyId).catch(() => null),
+    dbManager.getGlobalTotalCycles(companyId).catch(() => 0),
+    typeof dbManager.getMissingDates === 'function'
+      ? dbManager.getMissingDates(companyId, 7).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  const clientName = clientInfo?.name || 'SLV';
+  const clientLoc = clientInfo?.location ? ` (${clientInfo.location})` : '';
+  const lastRef = state.lastPollAt || state.lastDbWriteAt || missingCheck?.lastMachineUpdateAt || null;
+  let lastSeenStr = 'Unknown';
+  if (lastRef) {
+    try {
+      const d = new Date(new Date(lastRef).getTime() + 330 * 60 * 1000);
+      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      const hr = d.getUTCHours();
+      const h12 = hr % 12 === 0 ? 12 : hr % 12;
+      const ap = hr >= 12 ? 'PM' : 'AM';
+      lastSeenStr = `${String(d.getUTCDate()).padStart(2, '0')} ${months[d.getUTCMonth()]} ${d.getUTCFullYear()}, ${String(h12).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')} ${ap} IST`;
+    } catch (_) {
+      lastSeenStr = String(lastRef);
+    }
+  }
+
+  const lines = [
+    `*ALERT: ${clientName}${clientLoc} — PLC / Machine Not Communicating*`,
+    `Time: ${ist.displayDate} (${ist.displayTime})`,
+    ``,
+    `The Siemens S7-1500 PLC is currently *OFFLINE / NOT COMMUNICATING* with the cloud server.`,
+    `- Offline Duration: ${offlineMinutes} min`,
+    `- Last Data Received: ${lastSeenStr}`,
+    `- Last Recorded Total Cycles: ${formatNum(globalTotal)}`,
+    ``,
+    `*Please Check at Plant Site:*`,
+    `1. Factory PC is powered ON & connected to internet`,
+    `2. OpenVPN app on factory PC is connected (green)`,
+    `3. PLC panel power & Ethernet cable (192.168.0.1)`,
+    ``,
+    `Portal: https://skitecks.com`,
+  ];
+
+  return {
+    companyId,
+    dateStr: ist.dateStr,
+    text: lines.join('\n'),
+  };
+}
+
+/**
+ * Sends "PLC / Machine Not Communicating" WhatsApp alert to all configured numbers.
+ */
+async function sendPlcOfflineAlert(dbManager, getStateFn, { force = false, offlineMinutes = 0, overrideRecipients = null } = {}) {
+  const msg = await buildPlcOfflineMessage(dbManager, getStateFn, offlineMinutes);
+  const recipients = overrideRecipients && overrideRecipients.length > 0
+    ? overrideRecipients
+    : getRecipients();
+
+  if (recipients.length === 0) {
+    return {
+      success: false,
+      reason: 'No CallMeBot WhatsApp API keys configured in .env (set WHATSAPP_RECIPIENTS=91XXXXXXXXXX:APIKEY)',
+      preview: msg.text,
+    };
+  }
+
+  const cooldownMin = parseInt(process.env.WHATSAPP_OFFLINE_COOLDOWN_MINUTES || String(DEFAULT_OFFLINE_COOLDOWN_MIN), 10);
+  const alertKey = `whatsapp_plc_offline:${msg.companyId}:${msg.dateStr}`;
+  if (!force && dbManager && typeof dbManager.hasAlertBeenSent === 'function') {
+    const alreadySent = await dbManager.hasAlertBeenSent(alertKey, cooldownMin).catch(() => false);
+    if (alreadySent) {
+      return { success: false, reason: 'cooldown_active', date: msg.dateStr };
+    }
+  }
+
+  const results = [];
+  for (let i = 0; i < recipients.length; i++) {
+    const r = recipients[i];
+    const delivery = await sendViaCallMeBot(r.phone, r.apikey, msg.text);
+    results.push(delivery);
+    console.log(`[WHATSAPP] PLC OFFLINE alert → ${delivery.phone}: ${delivery.sent ? 'SENT ✅' : 'FAILED ❌'} (${delivery.response || delivery.error || ''})`);
+    if (i < recipients.length - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  }
+
+  const sentCount = results.filter((r) => r.sent).length;
+  if (sentCount > 0) {
+    whatsappOutageAlertSent = true;
+    lastOfflineAlertAt = new Date().toISOString();
+    if (dbManager && typeof dbManager.recordAlertSent === 'function') {
+      await dbManager.recordAlertSent(
+        msg.companyId,
+        alertKey,
+        'WHATSAPP_PLC_OFFLINE',
+        results.filter(r => r.sent).map(r => r.phone).join(','),
+        `PLC Not Communicating WhatsApp Alert — ${msg.dateStr}`,
+        msg.text
+      ).catch(() => {});
+    }
+  }
+
+  lastOfflineAlertResult = {
+    success: sentCount > 0,
+    sentAt: new Date().toISOString(),
+    sentCount,
+    totalRecipients: recipients.length,
+    results,
+  };
+  return lastOfflineAlertResult;
+}
+
+/**
+ * Sends a recovery WhatsApp message once PLC communication resumes after an offline alert.
+ */
+async function sendPlcRestoredAlert(dbManager, getStateFn) {
+  const state = typeof getStateFn === 'function' ? getStateFn() : {};
+  const companyId = state.companyId || process.env.COMPANY_ID || 'bricks-001';
+  const ist = getIstNow();
+  const recipients = getRecipients();
+  if (recipients.length === 0) return;
+
+  const clientInfo = await dbManager.getClient(companyId).catch(() => null);
+  const clientName = clientInfo?.name || 'SLV';
+  const text = [
+    `*RESOLVED: ${clientName} — PLC Communication Restored*`,
+    `Time: ${ist.displayDate} (${ist.displayTime})`,
+    ``,
+    `The Siemens S7-1500 PLC is back *ONLINE* and live production data is syncing to the database.`,
+    `Portal: https://skitecks.com`,
+  ].join('\n');
+
+  for (let i = 0; i < recipients.length; i++) {
+    const r = recipients[i];
+    const delivery = await sendViaCallMeBot(r.phone, r.apikey, text);
+    console.log(`[WHATSAPP] PLC RESTORED notice → ${delivery.phone}: ${delivery.sent ? 'SENT ✅' : 'FAILED ❌'}`);
+    if (i < recipients.length - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  }
+}
+
+/**
+ * Monitors PLC communication every minute:
+ *  - If PLC is not communicating for >= WHATSAPP_OFFLINE_ALERT_MINUTES (default 15m),
+ *    immediately alerts client on WhatsApp.
+ *  - When PLC reconnects after an outage alert, sends a Restored message.
+ */
+async function checkPlcConnectivityAlert(dbManager, getStateFn) {
+  const state = typeof getStateFn === 'function' ? getStateFn() : {};
+  const thresholdMin = parseInt(process.env.WHATSAPP_OFFLINE_ALERT_MINUTES || String(DEFAULT_OFFLINE_ALERT_MIN), 10);
+
+  if (state.plcConnected) {
+    plcOfflineSinceMs = null;
+    if (whatsappOutageAlertSent) {
+      whatsappOutageAlertSent = false;
+      await sendPlcRestoredAlert(dbManager, getStateFn).catch(() => {});
+    }
+    return;
+  }
+
+  // PLC is NOT connected — track how long it has been offline
+  if (!plcOfflineSinceMs) {
+    const lastRef = state.lastPollAt || state.lastDbWriteAt;
+    plcOfflineSinceMs = lastRef ? new Date(lastRef).getTime() : Date.now();
+  }
+
+  const offlineMinutes = Math.floor((Date.now() - plcOfflineSinceMs) / 60000);
+  if (offlineMinutes >= thresholdMin) {
+    await sendPlcOfflineAlert(dbManager, getStateFn, { force: false, offlineMinutes });
+  }
+}
+
+/**
  * Checks every minute if it is >= configured IST time (default 18:00 / 6:00 PM IST)
- * and sends today's report once per calendar day (IST).
+ * and sends today's report once per calendar day (IST), AND runs PLC offline check.
  */
 async function checkAndTriggerDailyReport(dbManager, getStateFn) {
+  // 1. Check PLC connectivity every minute for immediate offline WhatsApp alerts
+  await checkPlcConnectivityAlert(dbManager, getStateFn).catch((e) =>
+    console.error('[WHATSAPP] PLC connectivity alert check error:', e.message)
+  );
+
+  // 2. Check 6:00 PM IST daily report window
   const sched = getScheduleConfig();
   const ist = getIstNow();
 
@@ -390,6 +587,7 @@ async function getStatus(dbManager, getStateFn) {
   const alertKey = `whatsapp_daily_report:${companyId}:${ist.dateStr}`;
   const sentToday = await dbManager.hasAlertBeenSent(alertKey, 20 * 60).catch(() => false);
   const preview = await buildDailyReportMessage(dbManager, getStateFn).catch(() => null);
+  const offlinePreview = await buildPlcOfflineMessage(dbManager, getStateFn, 15).catch(() => null);
 
   return {
     provider: 'CallMeBot',
@@ -397,6 +595,11 @@ async function getStatus(dbManager, getStateFn) {
     scheduleIst: `${sched.timeStr} IST`,
     currentIst: `${ist.displayDate} ${ist.displayTime}`,
     sentToday,
+    offlineAlertThresholdMinutes: parseInt(process.env.WHATSAPP_OFFLINE_ALERT_MINUTES || String(DEFAULT_OFFLINE_ALERT_MIN), 10),
+    offlineAlertCooldownMinutes: parseInt(process.env.WHATSAPP_OFFLINE_COOLDOWN_MINUTES || String(DEFAULT_OFFLINE_COOLDOWN_MIN), 10),
+    plcOfflineSince: plcOfflineSinceMs ? new Date(plcOfflineSinceMs).toISOString() : null,
+    lastOfflineAlertAt,
+    lastOfflineAlertResult,
     recipients: recipients.map((r) => ({
       phone: r.phone,
       apikeyMasked: r.apikey.length > 2 ? `${r.apikey.slice(0, 2)}***` : '***',
@@ -405,13 +608,16 @@ async function getStatus(dbManager, getStateFn) {
     lastRunAt,
     lastSendResult,
     previewMessage: preview ? preview.text : null,
+    offlineAlertPreview: offlinePreview ? offlinePreview.text : null,
   };
 }
 
 module.exports = {
   startScheduler,
   sendDailyReport,
+  sendPlcOfflineAlert,
   buildDailyReportMessage,
+  buildPlcOfflineMessage,
   sendViaCallMeBot,
   getStatus,
 };
