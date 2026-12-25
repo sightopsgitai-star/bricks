@@ -1466,18 +1466,16 @@ app.get('/api/admin/whatsapp-status', requireAuth, async (req, res) => {
   }
 });
 
-/** Admin — Send Today's Daily WhatsApp Report Immediately */
+/** Admin — Send Today's Daily WhatsApp Report Immediately (Meta Cloud API) */
 app.post('/api/admin/send-daily-whatsapp', requireAuth, async (req, res) => {
   if (req.user.role !== 'admin') return res.sendStatus(403);
   try {
     const body = req.body || {};
-    const overrideRecipients = (body.phone && body.apikey)
-      ? [{ phone: body.phone, apikey: body.apikey }]
-      : null;
+    const overridePhones = body.phone ? [body.phone] : (Array.isArray(body.phones) ? body.phones : null);
     const result = await whatsappService.sendDailyReport(
       dbManager,
       () => ({ companyId: COMPANY_ID, plcConnected, lastPollAt, lastDbWriteAt }),
-      { force: true, overrideRecipients }
+      { force: true, overridePhones, useHelloWorld: Boolean(body.useHelloWorld) }
     );
     res.json(result);
   } catch (err) {
@@ -1485,18 +1483,16 @@ app.post('/api/admin/send-daily-whatsapp', requireAuth, async (req, res) => {
   }
 });
 
-/** Admin — Test PLC Not Communicating WhatsApp Alert Immediately */
+/** Admin — Test PLC Not Communicating WhatsApp Alert Immediately (Meta Cloud API) */
 app.post('/api/admin/test-whatsapp-offline', requireAuth, async (req, res) => {
   if (req.user.role !== 'admin') return res.sendStatus(403);
   try {
     const body = req.body || {};
-    const overrideRecipients = (body.phone && body.apikey)
-      ? [{ phone: body.phone, apikey: body.apikey }]
-      : null;
+    const overridePhones = body.phone ? [body.phone] : (Array.isArray(body.phones) ? body.phones : null);
     const result = await whatsappService.sendPlcOfflineAlert(
       dbManager,
       () => ({ companyId: COMPANY_ID, plcConnected, lastPollAt, lastDbWriteAt }),
-      { force: true, offlineMinutes: body.offlineMinutes || 15, overrideRecipients }
+      { force: true, offlineMinutes: body.offlineMinutes || 15, overridePhones }
     );
     res.json(result);
   } catch (err) {

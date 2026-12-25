@@ -3,19 +3,32 @@
 const https = require('https');
 
 /**
- * Automated Daily WhatsApp Report Service (via CallMeBot Free WhatsApp API)
+ * Official Meta WhatsApp Business Cloud API Service
+ * Sends:
+ *  1. Automated Daily Wet + Dry Area Production Report at 6:00 PM IST (configurable)
+ *  2. Immediate "PLC / Machine Not Communicating" alerts when offline >= 15 min
+ *  3. Automatic "PLC Communication Restored" notifications on reconnect
  *
  * Environment variables (.env):
- *   WHATSAPP_RECIPIENTS        - Comma-separated "phone:apikey" pairs, e.g.:
- *                                919663204842:123456,919019743715:654321
- *   WHATSAPP_PHONE_1 / WHATSAPP_APIKEY_1 (optional individual fallback pairs up to _10)
- *   WHATSAPP_REPORT_TIME_IST   - Daily send time in 24h IST format (default: "18:00" = 6:00 PM IST)
+ *   META_WA_PHONE_NUMBER_ID          - Phone Number ID from Meta Developer Portal (WhatsApp -> API Setup)
+ *   META_WA_ACCESS_TOKEN             - Permanent System User Token (or Temporary Test Token)
+ *   META_WA_API_VERSION              - Graph API version (default: v21.0)
+ *   WHATSAPP_TO_NUMBERS              - Comma-separated recipient phone numbers (e.g. 919663204842,919876543210)
+ *   WHATSAPP_REPORT_TIME_IST         - Daily report send time in 24h IST (default: "18:00")
+ *   WHATSAPP_OFFLINE_ALERT_MINUTES   - Minutes offline before alerting client (default: 15)
+ *   WHATSAPP_OFFLINE_COOLDOWN_MINUTES- Cooldown between repeat offline reminders (default: 180)
+ *
+ * Optional Approved Meta Utility Templates (required by Meta for messages outside 24h customer reply window):
+ *   META_WA_TEMPLATE_LANG            - Template language code (default: "en")
+ *   META_WA_DAILY_TEMPLATE           - Template name for daily report (6 body params: client, date, wet, dry, energy, status)
+ *   META_WA_OFFLINE_TEMPLATE         - Template name for PLC offline alert (5 body params: client, time, offlineMin, lastSeen, totalCycles)
+ *   META_WA_RESTORED_TEMPLATE        - Template name for PLC restored notice (2 body params: client, time)
  */
 
 const DEFAULT_REPORT_TIME_IST = '18:00';
 const DEFAULT_PHONES = ['919663204842'];
-const DEFAULT_OFFLINE_ALERT_MIN = 15;   // Alert client on WhatsApp after 15 min of PLC not communicating
-const DEFAULT_OFFLINE_COOLDOWN_MIN = 180; // Re-remind every 3 hours if still offline
+const DEFAULT_OFFLINE_ALERT_MIN = 15;
+const DEFAULT_OFFLINE_COOLDOWN_MIN = 180;
 
 let schedulerTimer = null;
 let lastRunAt = null;
@@ -33,41 +46,58 @@ function normalizePhone(raw) {
   return digits;
 }
 
-/** Parse configured CallMeBot recipients from environment variables. */
+function getMetaConfig() {
+  const phoneNumberId = (process.env.META_WA_PHONE_NUMBER_ID || '').trim();
+  const accessToken = (process.env.META_WA_ACCESS_TOKEN || '').trim();
+  const apiVersion = (process.env.META_WA_API_VERSION || 'v21.0').trim();
+  const templateLang = (process.env.META_WA_TEMPLATE_LANG || 'en').trim();
+  const dailyTemplate = (process.env.META_WA_DAILY_TEMPLATE || '').trim();
+  const offlineTemplate = (process.env.META_WA_OFFLINE_TEMPLATE || '').trim();
+  const restoredTemplate = (process.env.META_WA_RESTORED_TEMPLATE || '').trim();
+
+  return {
+    phoneNumberId,
+    accessToken,
+    apiVersion,
+    templateLang,
+    dailyTemplate,
+    offlineTemplate,
+    restoredTemplate,
+    credentialsConfigured: Boolean(phoneNumberId && accessToken),
+  };
+}
+
+/** Parse configured recipient WhatsApp numbers from environment variables. */
 function getRecipients() {
-  const recipients = [];
+  const phones = [];
   const seen = new Set();
 
-  const combinedLists = [
-    (process.env.WHATSAPP_RECIPIENTS || '').trim(),
-    (process.env.WHATSAPP_CLIENT_RECIPIENTS || '').trim(),
+  const rawLists = [
+    (process.env.WHATSAPP_TO_NUMBERS || '').trim(),
+    (process.env.WHATSAPP_CLIENT_NUMBERS || '').trim(),
+    (process.env.WHATSAPP_RECIPIENTS || '').trim(), // backward-compat: strips any ":key" suffix
   ].filter(Boolean).join(',');
 
-  if (combinedLists) {
-    for (const entry of combinedLists.split(',')) {
-      const trimmed = entry.trim();
-      if (!trimmed) continue;
-      const sepIdx = trimmed.indexOf(':');
-      if (sepIdx === -1) continue;
-      const phone = normalizePhone(trimmed.slice(0, sepIdx));
-      const apikey = trimmed.slice(sepIdx + 1).trim();
-      if (phone && apikey && !seen.has(phone)) {
+  if (rawLists) {
+    for (const entry of rawLists.split(',')) {
+      const cleaned = entry.trim().split(':')[0];
+      const phone = normalizePhone(cleaned);
+      if (phone && !seen.has(phone)) {
         seen.add(phone);
-        recipients.push({ phone, apikey });
+        phones.push(phone);
       }
     }
   }
 
   for (let i = 1; i <= 10; i++) {
     const phone = normalizePhone(process.env[`WHATSAPP_PHONE_${i}`]);
-    const apikey = (process.env[`WHATSAPP_APIKEY_${i}`] || '').trim();
-    if (phone && apikey && !seen.has(phone)) {
+    if (phone && !seen.has(phone)) {
       seen.add(phone);
-      recipients.push({ phone, apikey });
+      phones.push(phone);
     }
   }
 
-  return recipients;
+  return phones;
 }
 
 /** Returns current date & time components strictly in IST (Asia/Kolkata, UTC+05:30). */
@@ -108,58 +138,124 @@ function formatNum(n) {
 }
 
 /**
- * Sends a single WhatsApp message via CallMeBot API using Node's built-in https module.
+ * Low-level POST helper to Official Meta WhatsApp Business Cloud API
+ * (https://graph.facebook.com/{version}/{phoneNumberId}/messages).
  */
-function sendViaCallMeBot(phone, apikey, text) {
+function postMetaMessage(payloadObj) {
   return new Promise((resolve) => {
-    const cleanPhone = normalizePhone(phone);
-    const cleanKey = String(apikey || '').trim();
-    if (!cleanPhone || !cleanKey) {
-      return resolve({ phone: cleanPhone, sent: false, error: 'Missing phone or CallMeBot apikey' });
+    const cfg = getMetaConfig();
+    if (!cfg.credentialsConfigured) {
+      return resolve({
+        phone: payloadObj.to,
+        sent: false,
+        error: 'META_WA_PHONE_NUMBER_ID or META_WA_ACCESS_TOKEN not configured in .env',
+      });
     }
 
-    const url = `https://api.callmebot.com/whatsapp.php?phone=${encodeURIComponent(cleanPhone)}&text=${encodeURIComponent(text)}&apikey=${encodeURIComponent(cleanKey)}`;
+    const bodyStr = JSON.stringify(payloadObj);
+    const req = https.request(
+      {
+        hostname: 'graph.facebook.com',
+        port: 443,
+        path: `/${cfg.apiVersion}/${cfg.phoneNumberId}/messages`,
+        method: 'POST',
+        timeout: 15000,
+        headers: {
+          Authorization: `Bearer ${cfg.accessToken}`,
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(bodyStr),
+        },
+      },
+      (res) => {
+        let raw = '';
+        res.on('data', (chunk) => { raw += chunk; });
+        res.on('end', () => {
+          let parsed = null;
+          try { parsed = JSON.parse(raw); } catch (_) {}
 
-    const req = https.get(url, { timeout: 15000 }, (res) => {
-      let body = '';
-      res.on('data', (chunk) => { body += chunk; });
-      res.on('end', () => {
-        const cleanBody = body.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
-        const lower = cleanBody.toLowerCase();
-        const isError =
-          res.statusCode < 200 ||
-          res.statusCode >= 300 ||
-          lower.includes('apikey is invalid') ||
-          lower.includes('not authorized') ||
-          lower.includes('error:') ||
-          lower.includes('failed');
-
-        if (isError) {
-          resolve({
-            phone: cleanPhone,
-            sent: false,
-            statusCode: res.statusCode,
-            response: cleanBody.slice(0, 200),
-          });
-        } else {
-          resolve({
-            phone: cleanPhone,
-            sent: true,
-            statusCode: res.statusCode,
-            response: cleanBody.slice(0, 200) || 'Message queued',
-          });
-        }
-      });
-    });
+          if (res.statusCode >= 200 && res.statusCode < 300 && parsed && parsed.messages) {
+            resolve({
+              phone: payloadObj.to,
+              sent: true,
+              statusCode: res.statusCode,
+              messageId: parsed.messages[0]?.id || null,
+            });
+          } else {
+            const errObj = parsed?.error || {};
+            const errMsg = errObj.message || raw.slice(0, 220) || `HTTP ${res.statusCode}`;
+            resolve({
+              phone: payloadObj.to,
+              sent: false,
+              statusCode: res.statusCode,
+              errorCode: errObj.code || null,
+              error: errMsg,
+            });
+          }
+        });
+      }
+    );
 
     req.on('timeout', () => {
       req.destroy();
-      resolve({ phone: cleanPhone, sent: false, error: 'Request timed out (15s)' });
+      resolve({ phone: payloadObj.to, sent: false, error: 'Meta Graph API request timed out (15s)' });
     });
 
     req.on('error', (err) => {
-      resolve({ phone: cleanPhone, sent: false, error: err.message });
+      resolve({ phone: payloadObj.to, sent: false, error: err.message });
     });
+
+    req.write(bodyStr);
+    req.end();
+  });
+}
+
+/**
+ * Sends a WhatsApp message via Official Meta Cloud API.
+ * Uses an approved Utility Template when `templateName` is provided (works 24/7),
+ * otherwise sends a formatted free-form text message.
+ */
+async function sendViaMetaWhatsApp(phone, { text, templateName = null, templateParams = [], templateLang = null }) {
+  const cleanPhone = normalizePhone(phone);
+  const cfg = getMetaConfig();
+  if (!cleanPhone) {
+    return { phone: cleanPhone, sent: false, error: 'Invalid phone number' };
+  }
+
+  if (templateName) {
+    const langCode = templateLang || cfg.templateLang || 'en';
+    const templateObj = {
+      name: templateName,
+      language: { code: langCode },
+    };
+    if (Array.isArray(templateParams) && templateParams.length > 0) {
+      templateObj.components = [
+        {
+          type: 'body',
+          parameters: templateParams.map((p) => ({
+            type: 'text',
+            text: String(p ?? '-').replace(/[\r\n\t]+/g, ' ').slice(0, 500),
+          })),
+        },
+      ];
+    }
+    return postMetaMessage({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: cleanPhone,
+      type: 'template',
+      template: templateObj,
+    });
+  }
+
+  return postMetaMessage({
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: cleanPhone,
+    type: 'text',
+    text: {
+      preview_url: false,
+      body: text,
+    },
   });
 }
 
@@ -195,7 +291,6 @@ async function buildDailyReportMessage(dbManager, getStateFn) {
   const downtimeMin = todayStats ? (todayStats.downtime || 0) : 0;
   const targetPct = targetCount > 0 ? ((todayBlocks / targetCount) * 100).toFixed(1) : '0.0';
 
-  // Calculate today's energy delta from persisted energy history
   let todayKwhUsed = null;
   const todayPoints = (energyHist?.today || []).filter(p => Number(p.kwh) > 0);
   if (todayPoints.length >= 2) {
@@ -205,7 +300,6 @@ async function buildDailyReportMessage(dbManager, getStateFn) {
   }
   const totalKwh = lastEnergy && lastEnergy.kwh > 0 ? Number(lastEnergy.kwh).toFixed(2) : null;
 
-  // Find peak production hour today
   let peakHourStr = null;
   let peakBlocks = 0;
   if (hourly && typeof hourly === 'object') {
@@ -261,84 +355,23 @@ async function buildDailyReportMessage(dbManager, getStateFn) {
   }
   lines.push(`- Portal: https://skitecks.com`);
 
+  // Structured parameters if an approved Meta Utility Template (6 body vars) is configured
+  const templateParams = [
+    `${clientName}${clientLoc}`,
+    `${ist.displayDate} (${ist.displayTime})`,
+    `Blocks: ${formatNum(todayBlocks)}/${formatNum(targetCount)} (${targetPct}%), Cycles: ${formatNum(todayCycles)}, Total: ${formatNum(totalCycles)}, Downtime: ${downtimeMin}m`,
+    `Pallets: ${formatNum(dryToday?.palletsPicked || 0)}, Picked: ${formatNum(dryToday?.totalPickingBlocks || 0)}, Packaged: ${formatNum(dryToday?.totalPackagingBlocks || 0)} (${formatNum(dryToday?.totalPackagingCount || 0)} packs)`,
+    `Meter: ${totalKwh ? `${totalKwh} kWh` : 'N/A'}${todayKwhUsed !== null ? ` (Today: ${todayKwhUsed} kWh)` : ''}`,
+    `PLC: ${state.plcConnected ? 'ONLINE' : 'OFFLINE'} | DB Saved Today: ${hasTodayData ? 'YES' : 'NO'}`,
+  ];
+
   return {
     companyId,
     dateStr: ist.dateStr,
     hasTodayData,
     text: lines.join('\n'),
+    templateParams,
   };
-}
-
-/**
- * Sends today's daily report to all configured recipients (or an explicit override list).
- */
-async function sendDailyReport(dbManager, getStateFn, { force = false, overrideRecipients = null } = {}) {
-  if (isSending) {
-    return { success: false, reason: 'Already sending' };
-  }
-  isSending = true;
-  try {
-    const report = await buildDailyReportMessage(dbManager, getStateFn);
-    const recipients = overrideRecipients && overrideRecipients.length > 0
-      ? overrideRecipients
-      : getRecipients();
-
-    if (recipients.length === 0) {
-      const res = {
-        success: false,
-        reason: 'No CallMeBot WhatsApp API keys configured in .env (set WHATSAPP_RECIPIENTS=919663204842:KEY1,919019743715:KEY2)',
-        date: report.dateStr,
-        preview: report.text,
-      };
-      lastSendResult = res;
-      return res;
-    }
-
-    const alertKey = `whatsapp_daily_report:${report.companyId}:${report.dateStr}`;
-    if (!force && dbManager && typeof dbManager.hasAlertBeenSent === 'function') {
-      const alreadySent = await dbManager.hasAlertBeenSent(alertKey, 20 * 60).catch(() => false);
-      if (alreadySent) {
-        return { success: false, reason: 'already_sent_today', date: report.dateStr };
-      }
-    }
-
-    const results = [];
-    for (let i = 0; i < recipients.length; i++) {
-      const r = recipients[i];
-      const delivery = await sendViaCallMeBot(r.phone, r.apikey, report.text);
-      results.push(delivery);
-      console.log(`[WHATSAPP] Daily report → ${delivery.phone}: ${delivery.sent ? 'SENT ✅' : 'FAILED ❌'} (${delivery.response || delivery.error || ''})`);
-      // Brief pause between recipients to respect CallMeBot rate limits
-      if (i < recipients.length - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-      }
-    }
-
-    const sentCount = results.filter((r) => r.sent).length;
-    if (sentCount > 0 && dbManager && typeof dbManager.recordAlertSent === 'function') {
-      await dbManager.recordAlertSent(
-        report.companyId,
-        alertKey,
-        'WHATSAPP_DAILY_REPORT',
-        results.filter(r => r.sent).map(r => r.phone).join(','),
-        `Daily WhatsApp Report — ${report.dateStr}`,
-        report.text
-      ).catch(() => {});
-    }
-
-    lastRunAt = new Date().toISOString();
-    lastSendResult = {
-      success: sentCount > 0,
-      date: report.dateStr,
-      sentAt: lastRunAt,
-      sentCount,
-      totalRecipients: recipients.length,
-      results,
-    };
-    return lastSendResult;
-  } finally {
-    isSending = false;
-  }
 }
 
 /**
@@ -391,26 +424,117 @@ async function buildPlcOfflineMessage(dbManager, getStateFn, offlineMinutes = 0)
     `Portal: https://skitecks.com`,
   ];
 
+  // Structured parameters if an approved Meta Utility Template (5 body vars) is configured
+  const templateParams = [
+    `${clientName}${clientLoc}`,
+    `${ist.displayDate} (${ist.displayTime})`,
+    `${offlineMinutes} min`,
+    lastSeenStr,
+    formatNum(globalTotal),
+  ];
+
   return {
     companyId,
     dateStr: ist.dateStr,
     text: lines.join('\n'),
+    templateParams,
   };
 }
 
 /**
- * Sends "PLC / Machine Not Communicating" WhatsApp alert to all configured numbers.
+ * Sends today's daily report to all configured numbers via Official Meta WhatsApp Cloud API.
  */
-async function sendPlcOfflineAlert(dbManager, getStateFn, { force = false, offlineMinutes = 0, overrideRecipients = null } = {}) {
+async function sendDailyReport(dbManager, getStateFn, { force = false, overridePhones = null, useHelloWorld = false } = {}) {
+  if (isSending) {
+    return { success: false, reason: 'Already sending' };
+  }
+  isSending = true;
+  try {
+    const cfg = getMetaConfig();
+    const report = await buildDailyReportMessage(dbManager, getStateFn);
+    const recipients = overridePhones && overridePhones.length > 0
+      ? overridePhones.map(normalizePhone).filter(Boolean)
+      : getRecipients();
+
+    if (!cfg.credentialsConfigured || recipients.length === 0) {
+      const res = {
+        success: false,
+        reason: !cfg.credentialsConfigured
+          ? 'META_WA_PHONE_NUMBER_ID or META_WA_ACCESS_TOKEN not configured in .env'
+          : 'No recipient phone numbers configured in WHATSAPP_TO_NUMBERS',
+        date: report.dateStr,
+        preview: report.text,
+      };
+      lastSendResult = res;
+      return res;
+    }
+
+    const alertKey = `whatsapp_daily_report:${report.companyId}:${report.dateStr}`;
+    if (!force && dbManager && typeof dbManager.hasAlertBeenSent === 'function') {
+      const alreadySent = await dbManager.hasAlertBeenSent(alertKey, 20 * 60).catch(() => false);
+      if (alreadySent) {
+        return { success: false, reason: 'already_sent_today', date: report.dateStr };
+      }
+    }
+
+    const results = [];
+    for (const phone of recipients) {
+      const delivery = useHelloWorld
+        ? await sendViaMetaWhatsApp(phone, { templateName: 'hello_world', templateLang: 'en_US' })
+        : await sendViaMetaWhatsApp(phone, {
+            text: report.text,
+            templateName: cfg.dailyTemplate || null,
+            templateParams: report.templateParams,
+          });
+      results.push(delivery);
+      console.log(`[META WA] Daily report → ${delivery.phone}: ${delivery.sent ? `SENT ✅ (${delivery.messageId})` : `FAILED ❌ (${delivery.error})`}`);
+    }
+
+    const sentCount = results.filter((r) => r.sent).length;
+    if (sentCount > 0 && !useHelloWorld && dbManager && typeof dbManager.recordAlertSent === 'function') {
+      await dbManager.recordAlertSent(
+        report.companyId,
+        alertKey,
+        'WHATSAPP_DAILY_REPORT',
+        results.filter(r => r.sent).map(r => r.phone).join(','),
+        `Daily WhatsApp Report — ${report.dateStr}`,
+        report.text
+      ).catch(() => {});
+    }
+
+    lastRunAt = new Date().toISOString();
+    lastSendResult = {
+      success: sentCount > 0,
+      provider: 'Meta WhatsApp Cloud API',
+      mode: useHelloWorld ? 'hello_world' : (cfg.dailyTemplate ? `template:${cfg.dailyTemplate}` : 'text'),
+      date: report.dateStr,
+      sentAt: lastRunAt,
+      sentCount,
+      totalRecipients: recipients.length,
+      results,
+    };
+    return lastSendResult;
+  } finally {
+    isSending = false;
+  }
+}
+
+/**
+ * Sends "PLC / Machine Not Communicating" WhatsApp alert via Official Meta Cloud API.
+ */
+async function sendPlcOfflineAlert(dbManager, getStateFn, { force = false, offlineMinutes = 0, overridePhones = null } = {}) {
+  const cfg = getMetaConfig();
   const msg = await buildPlcOfflineMessage(dbManager, getStateFn, offlineMinutes);
-  const recipients = overrideRecipients && overrideRecipients.length > 0
-    ? overrideRecipients
+  const recipients = overridePhones && overridePhones.length > 0
+    ? overridePhones.map(normalizePhone).filter(Boolean)
     : getRecipients();
 
-  if (recipients.length === 0) {
+  if (!cfg.credentialsConfigured || recipients.length === 0) {
     return {
       success: false,
-      reason: 'No CallMeBot WhatsApp API keys configured in .env (set WHATSAPP_RECIPIENTS=91XXXXXXXXXX:APIKEY)',
+      reason: !cfg.credentialsConfigured
+        ? 'META_WA_PHONE_NUMBER_ID or META_WA_ACCESS_TOKEN not configured in .env'
+        : 'No recipient phone numbers configured in WHATSAPP_TO_NUMBERS',
       preview: msg.text,
     };
   }
@@ -425,14 +549,14 @@ async function sendPlcOfflineAlert(dbManager, getStateFn, { force = false, offli
   }
 
   const results = [];
-  for (let i = 0; i < recipients.length; i++) {
-    const r = recipients[i];
-    const delivery = await sendViaCallMeBot(r.phone, r.apikey, msg.text);
+  for (const phone of recipients) {
+    const delivery = await sendViaMetaWhatsApp(phone, {
+      text: msg.text,
+      templateName: cfg.offlineTemplate || null,
+      templateParams: msg.templateParams,
+    });
     results.push(delivery);
-    console.log(`[WHATSAPP] PLC OFFLINE alert → ${delivery.phone}: ${delivery.sent ? 'SENT ✅' : 'FAILED ❌'} (${delivery.response || delivery.error || ''})`);
-    if (i < recipients.length - 1) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-    }
+    console.log(`[META WA] PLC OFFLINE alert → ${delivery.phone}: ${delivery.sent ? `SENT ✅ (${delivery.messageId})` : `FAILED ❌ (${delivery.error})`}`);
   }
 
   const sentCount = results.filter((r) => r.sent).length;
@@ -453,6 +577,8 @@ async function sendPlcOfflineAlert(dbManager, getStateFn, { force = false, offli
 
   lastOfflineAlertResult = {
     success: sentCount > 0,
+    provider: 'Meta WhatsApp Cloud API',
+    mode: cfg.offlineTemplate ? `template:${cfg.offlineTemplate}` : 'text',
     sentAt: new Date().toISOString(),
     sentCount,
     totalRecipients: recipients.length,
@@ -465,38 +591,35 @@ async function sendPlcOfflineAlert(dbManager, getStateFn, { force = false, offli
  * Sends a recovery WhatsApp message once PLC communication resumes after an offline alert.
  */
 async function sendPlcRestoredAlert(dbManager, getStateFn) {
+  const cfg = getMetaConfig();
+  const recipients = getRecipients();
+  if (!cfg.credentialsConfigured || recipients.length === 0) return;
+
   const state = typeof getStateFn === 'function' ? getStateFn() : {};
   const companyId = state.companyId || process.env.COMPANY_ID || 'bricks-001';
   const ist = getIstNow();
-  const recipients = getRecipients();
-  if (recipients.length === 0) return;
 
   const clientInfo = await dbManager.getClient(companyId).catch(() => null);
   const clientName = clientInfo?.name || 'SLV';
+  const timeStr = `${ist.displayDate} (${ist.displayTime})`;
   const text = [
     `*RESOLVED: ${clientName} — PLC Communication Restored*`,
-    `Time: ${ist.displayDate} (${ist.displayTime})`,
+    `Time: ${timeStr}`,
     ``,
     `The Siemens S7-1500 PLC is back *ONLINE* and live production data is syncing to the database.`,
     `Portal: https://skitecks.com`,
   ].join('\n');
 
-  for (let i = 0; i < recipients.length; i++) {
-    const r = recipients[i];
-    const delivery = await sendViaCallMeBot(r.phone, r.apikey, text);
-    console.log(`[WHATSAPP] PLC RESTORED notice → ${delivery.phone}: ${delivery.sent ? 'SENT ✅' : 'FAILED ❌'}`);
-    if (i < recipients.length - 1) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-    }
+  for (const phone of recipients) {
+    const delivery = await sendViaMetaWhatsApp(phone, {
+      text,
+      templateName: cfg.restoredTemplate || null,
+      templateParams: [clientName, timeStr],
+    });
+    console.log(`[META WA] PLC RESTORED notice → ${delivery.phone}: ${delivery.sent ? 'SENT ✅' : `FAILED ❌ (${delivery.error})`}`);
   }
 }
 
-/**
- * Monitors PLC communication every minute:
- *  - If PLC is not communicating for >= WHATSAPP_OFFLINE_ALERT_MINUTES (default 15m),
- *    immediately alerts client on WhatsApp.
- *  - When PLC reconnects after an outage alert, sends a Restored message.
- */
 async function checkPlcConnectivityAlert(dbManager, getStateFn) {
   const state = typeof getStateFn === 'function' ? getStateFn() : {};
   const thresholdMin = parseInt(process.env.WHATSAPP_OFFLINE_ALERT_MINUTES || String(DEFAULT_OFFLINE_ALERT_MIN), 10);
@@ -510,7 +633,6 @@ async function checkPlcConnectivityAlert(dbManager, getStateFn) {
     return;
   }
 
-  // PLC is NOT connected — track how long it has been offline
   if (!plcOfflineSinceMs) {
     const lastRef = state.lastPollAt || state.lastDbWriteAt;
     plcOfflineSinceMs = lastRef ? new Date(lastRef).getTime() : Date.now();
@@ -522,17 +644,11 @@ async function checkPlcConnectivityAlert(dbManager, getStateFn) {
   }
 }
 
-/**
- * Checks every minute if it is >= configured IST time (default 18:00 / 6:00 PM IST)
- * and sends today's report once per calendar day (IST), AND runs PLC offline check.
- */
 async function checkAndTriggerDailyReport(dbManager, getStateFn) {
-  // 1. Check PLC connectivity every minute for immediate offline WhatsApp alerts
   await checkPlcConnectivityAlert(dbManager, getStateFn).catch((e) =>
-    console.error('[WHATSAPP] PLC connectivity alert check error:', e.message)
+    console.error('[META WA] PLC connectivity alert check error:', e.message)
   );
 
-  // 2. Check 6:00 PM IST daily report window
   const sched = getScheduleConfig();
   const ist = getIstNow();
 
@@ -540,8 +656,9 @@ async function checkAndTriggerDailyReport(dbManager, getStateFn) {
   const targetMins = sched.hour * 60 + sched.minute;
   if (currentMins < targetMins) return;
 
+  const cfg = getMetaConfig();
   const recipients = getRecipients();
-  if (recipients.length === 0) return;
+  if (!cfg.credentialsConfigured || recipients.length === 0) return;
 
   const state = typeof getStateFn === 'function' ? getStateFn() : {};
   const companyId = state.companyId || process.env.COMPANY_ID || 'bricks-001';
@@ -550,35 +667,36 @@ async function checkAndTriggerDailyReport(dbManager, getStateFn) {
   const alreadySent = await dbManager.hasAlertBeenSent(alertKey, 20 * 60).catch(() => false);
   if (alreadySent) return;
 
-  console.log(`[WHATSAPP] Scheduled daily report triggered (${ist.displayDate} ${ist.displayTime})...`);
+  console.log(`[META WA] Scheduled daily report triggered (${ist.displayDate} ${ist.displayTime})...`);
   await sendDailyReport(dbManager, getStateFn, { force: false });
 }
 
 function startScheduler(dbManager, getStateFn) {
+  const cfg = getMetaConfig();
   const sched = getScheduleConfig();
   const recipients = getRecipients();
   console.log(
-    `[WHATSAPP] Daily report scheduler active (time: ${sched.timeStr} IST | configured recipients: ${
-      recipients.length > 0 ? recipients.map(r => r.phone).join(', ') : `NONE — awaiting CallMeBot API keys for ${DEFAULT_PHONES.join(', ')}`
-    })`
+    `[META WA] Scheduler active (time: ${sched.timeStr} IST | Meta API: ${
+      cfg.credentialsConfigured ? `CONFIGURED (ID: ${cfg.phoneNumberId})` : 'NOT CONFIGURED'
+    } | recipients: ${recipients.length > 0 ? recipients.join(', ') : 'NONE'})`
   );
 
-  // Check once 45s after startup (handles missed 6:00 PM window if server restarted)
   setTimeout(() => {
     checkAndTriggerDailyReport(dbManager, getStateFn).catch((e) =>
-      console.error('[WHATSAPP] Scheduler check error:', e.message)
+      console.error('[META WA] Scheduler check error:', e.message)
     );
   }, 45 * 1000);
 
   if (schedulerTimer) clearInterval(schedulerTimer);
   schedulerTimer = setInterval(() => {
     checkAndTriggerDailyReport(dbManager, getStateFn).catch((e) =>
-      console.error('[WHATSAPP] Scheduler check error:', e.message)
+      console.error('[META WA] Scheduler check error:', e.message)
     );
   }, 60 * 1000);
 }
 
 async function getStatus(dbManager, getStateFn) {
+  const cfg = getMetaConfig();
   const sched = getScheduleConfig();
   const ist = getIstNow();
   const recipients = getRecipients();
@@ -590,8 +708,19 @@ async function getStatus(dbManager, getStateFn) {
   const offlinePreview = await buildPlcOfflineMessage(dbManager, getStateFn, 15).catch(() => null);
 
   return {
-    provider: 'CallMeBot',
-    configured: recipients.length > 0,
+    provider: 'Meta WhatsApp Business Cloud API',
+    configured: cfg.credentialsConfigured && recipients.length > 0,
+    metaCredentialsConfigured: cfg.credentialsConfigured,
+    phoneNumberIdMasked: cfg.phoneNumberId
+      ? `${cfg.phoneNumberId.slice(0, 4)}***${cfg.phoneNumberId.slice(-3)}`
+      : null,
+    apiVersion: cfg.apiVersion,
+    templates: {
+      language: cfg.templateLang,
+      dailyReportTemplate: cfg.dailyTemplate || null,
+      plcOfflineTemplate: cfg.offlineTemplate || null,
+      plcRestoredTemplate: cfg.restoredTemplate || null,
+    },
     scheduleIst: `${sched.timeStr} IST`,
     currentIst: `${ist.displayDate} ${ist.displayTime}`,
     sentToday,
@@ -600,10 +729,7 @@ async function getStatus(dbManager, getStateFn) {
     plcOfflineSince: plcOfflineSinceMs ? new Date(plcOfflineSinceMs).toISOString() : null,
     lastOfflineAlertAt,
     lastOfflineAlertResult,
-    recipients: recipients.map((r) => ({
-      phone: r.phone,
-      apikeyMasked: r.apikey.length > 2 ? `${r.apikey.slice(0, 2)}***` : '***',
-    })),
+    recipients,
     expectedDefaultPhones: DEFAULT_PHONES,
     lastRunAt,
     lastSendResult,
@@ -618,6 +744,6 @@ module.exports = {
   sendPlcOfflineAlert,
   buildDailyReportMessage,
   buildPlcOfflineMessage,
-  sendViaCallMeBot,
+  sendViaMetaWhatsApp,
   getStatus,
 };
