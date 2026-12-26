@@ -267,10 +267,11 @@ async function buildDailyReportMessage(dbManager, getStateFn) {
   const companyId = state.companyId || process.env.COMPANY_ID || 'bricks-001';
   const ist = getIstNow();
 
-  const [clientInfo, todayStats, globalTotal, lastRecipe, lastEnergy, energyHist, hourly, dryToday] = await Promise.all([
+  const [clientInfo, todayStats, globalTotal, reportSummary, lastRecipe, lastEnergy, energyHist, hourly, dryToday] = await Promise.all([
     dbManager.getClient(companyId).catch(() => null),
     dbManager.getTodayStats(companyId).catch(() => null),
     dbManager.getGlobalTotalCycles(companyId).catch(() => 0),
+    typeof dbManager.getReportSummary === 'function' ? dbManager.getReportSummary(companyId).catch(() => null) : Promise.resolve(null),
     dbManager.getLastKnownRecipeName(companyId).catch(() => null),
     dbManager.getLastKnownEnergy(companyId).catch(() => null),
     dbManager.getEnergyHistory(companyId).catch(() => ({ today: [], yesterday: [] })),
@@ -285,11 +286,18 @@ async function buildDailyReportMessage(dbManager, getStateFn) {
   const hasTodayData = Boolean(todayStats);
   const todayBlocks = todayStats ? (todayStats.production || 0) : 0;
   const todayCycles = todayStats ? (todayStats.cycles || 0) : 0;
+  const blockCountPerCycle = todayCycles > 0 && todayBlocks > 0
+    ? Math.round(todayBlocks / todayCycles)
+    : 24;
   const totalCycles = (todayStats && todayStats.cumulativeCycles > 0)
     ? todayStats.cumulativeCycles
     : (globalTotal || 0);
+  const totalProductionBlocks = (reportSummary && reportSummary.totalProduction > 0)
+    ? Math.round(reportSummary.totalProduction)
+    : todayBlocks;
   const downtimeMin = todayStats ? (todayStats.downtime || 0) : 0;
   const targetPct = targetCount > 0 ? ((todayBlocks / targetCount) * 100).toFixed(1) : '0.0';
+  const blockNameDisplay = lastRecipe || 'N/A';
 
   let todayKwhUsed = null;
   const todayPoints = (energyHist?.today || []).filter(p => Number(p.kwh) > 0);
@@ -319,47 +327,46 @@ async function buildDailyReportMessage(dbManager, getStateFn) {
     `*${clientName}${clientLoc} — Daily Production Report*`,
     `Date: ${ist.displayDate} (${ist.displayTime})`,
     ``,
-    `*Wet Area Summary (13 Machines):*`,
-    `- Today's Blocks: ${formatNum(todayBlocks)} / ${formatNum(targetCount)} (${targetPct}%)`,
-    `- Today's Cycles: ${formatNum(todayCycles)}`,
-    `- System Total Cycles: ${formatNum(totalCycles)}`,
-    `- Active Recipe: ${lastRecipe || 'N/A'}`,
-    `- Total Downtime: ${downtimeMin} min`,
+    `*Wet Area Production:*`,
+    `Today Count (Cycles) : ${formatNum(todayCycles)}`,
+    `Block Name           : ${blockNameDisplay}`,
+    `Block Count / Cycle  : ${formatNum(blockCountPerCycle)}`,
+    `No. of Blocks (Today): ${formatNum(todayBlocks)}`,
+    `Total Production     : ${formatNum(totalProductionBlocks)} blocks (${formatNum(totalCycles)} total cycles)`,
+    `Daily Target         : ${formatNum(todayBlocks)} / ${formatNum(targetCount)} (${targetPct}%)`,
+    `Total Downtime       : ${downtimeMin} min`,
   ];
 
   if (peakHourStr) {
-    lines.push(`- Peak Hour: ${peakHourStr}`);
+    lines.push(`Peak Hour            : ${peakHourStr}`);
   }
 
   lines.push(``);
-  lines.push(`*Dry Area Summary (Grabber & Packaging):*`);
-  lines.push(`- Pallets Picked Up: ${formatNum(dryToday?.palletsPicked || 0)}`);
-  lines.push(`- Grabber Picking Blocks: ${formatNum(dryToday?.totalPickingBlocks || 0)}`);
-  lines.push(`- Packaging Block Count: ${formatNum(dryToday?.totalPackagingBlocks || 0)}`);
-  lines.push(`- Packaging Count: ${formatNum(dryToday?.totalPackagingCount || 0)} packs`);
-  lines.push(`- Blocks / Grabber Pick: ${formatNum(dryToday?.blocksPerGrabber || 0)}`);
+  lines.push(`*Dry Area Production (Grabber & Packaging):*`);
+  lines.push(`Blocks / Grabber     : ${formatNum(dryToday?.blocksPerGrabber || 0)}`);
+  lines.push(`Pallets Picked       : ${formatNum(dryToday?.palletsPicked || 0)}`);
+  lines.push(`Picking Blocks       : ${formatNum(dryToday?.totalPickingBlocks || 0)}`);
+  lines.push(`Packaging Blocks     : ${formatNum(dryToday?.totalPackagingBlocks || 0)}`);
+  lines.push(`Packaging Count      : ${formatNum(dryToday?.totalPackagingCount || 0)} packs`);
 
   lines.push(``);
-  lines.push(`*Energy Summary:*`);
-  lines.push(`- Total Meter kWh: ${totalKwh ? `${totalKwh} kWh` : 'N/A'}`);
+  lines.push(`*Energy & Status:*`);
+  lines.push(`Total Meter kWh      : ${totalKwh ? `${totalKwh} kWh` : 'N/A'}`);
   if (todayKwhUsed !== null) {
-    lines.push(`- Today's Energy Used: ${todayKwhUsed} kWh`);
+    lines.push(`Today's Energy Used  : ${todayKwhUsed} kWh`);
   }
-
-  lines.push(``);
-  lines.push(`*System Status:*`);
-  lines.push(`- PLC Link: ${state.plcConnected ? 'ONLINE' : 'OFFLINE'}`);
-  lines.push(`- Stored in DB Today: ${hasTodayData ? 'YES' : 'NO (WARNING)'}`);
+  lines.push(`PLC Communication    : ${state.plcConnected ? 'ONLINE' : 'OFFLINE'}`);
+  lines.push(`Stored in DB Today   : ${hasTodayData ? 'YES' : 'NO (WARNING)'}`);
   if (!hasTodayData) {
-    lines.push(`WARNING: No production data was stored in DB today! Please check PLC/VPN.`);
+    lines.push(`WARNING: No production data was stored in DB today! Please check Factory PC / OpenVPN.`);
   }
-  lines.push(`- Portal: https://skitecks.com`);
+  lines.push(`Portal: https://skitecks.com`);
 
   // Structured parameters if an approved Meta Utility Template (6 body vars) is configured
   const templateParams = [
     `${clientName}${clientLoc}`,
     `${ist.displayDate} (${ist.displayTime})`,
-    `Blocks: ${formatNum(todayBlocks)}/${formatNum(targetCount)} (${targetPct}%), Cycles: ${formatNum(todayCycles)}, Total: ${formatNum(totalCycles)}, Downtime: ${downtimeMin}m`,
+    `Today Count: ${formatNum(todayCycles)}, Block Name: ${blockNameDisplay}, Block Count: ${formatNum(blockCountPerCycle)}, No. of Blocks: ${formatNum(todayBlocks)}, Total Production: ${formatNum(totalProductionBlocks)} blocks (${formatNum(totalCycles)} cycles)`,
     `Pallets: ${formatNum(dryToday?.palletsPicked || 0)}, Picked: ${formatNum(dryToday?.totalPickingBlocks || 0)}, Packaged: ${formatNum(dryToday?.totalPackagingBlocks || 0)} (${formatNum(dryToday?.totalPackagingCount || 0)} packs)`,
     `Meter: ${totalKwh ? `${totalKwh} kWh` : 'N/A'}${todayKwhUsed !== null ? ` (Today: ${todayKwhUsed} kWh)` : ''}`,
     `PLC: ${state.plcConnected ? 'ONLINE' : 'OFFLINE'} | DB Saved Today: ${hasTodayData ? 'YES' : 'NO'}`,
